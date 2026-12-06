@@ -8,9 +8,17 @@
 (() => {
   "use strict";
 
-  const PER_PAGE = 30;
+  // S9: 每页条数(30/50/100),用户选择存 localStorage,不写入 URL
+  const PER_PAGE_DEFAULT = 30;
+  const PAGE_SIZE_OPTIONS = [30, 50, 100];
+  const PAGE_SIZE_KEY = "clinproc-page-size";
   const $ = (s) => document.querySelector(s);
   const THEME_KEY = "clinproc-theme";
+
+  // S4/S5 display constants
+  const TOP_AUTHORS = 30;          // 默认展示的 Top-N 作者 chip
+  const AUTHOR_RESULT_CAP = 50;    // 作者搜索时最多展示的命中数
+  const LANG_LABEL = { en: "English", zh: "Chinese", ja: "Japanese" };
 
   // ---- English conference blurbs (shown on home cards) ----
   const CONF_DESC = {
@@ -57,15 +65,25 @@
     papers: [],
     confs: [],
     idx: null,
-    filters: { conf: new Set(), region: new Set(), year: new Set(), section: new Set() },
+    filters: {
+      conf: new Set(), region: new Set(), year: new Set(),
+      section: new Set(), event: new Set(), award: new Set(),
+      author: new Set(), lang: new Set(),
+    },
+    onlyPdf: false,      // S5: 仅显示有 PDF 直链的论文
+    authorQuery: "",     // S4: 作者搜索框(只影响 chip 列表,不影响结果集)
+    authorIndex: null,   // S4: Map<author, count>,首次需要时聚合一次并缓存
     query: "",
     sort: "year-desc",
     page: 1,
+    perPage: PER_PAGE_DEFAULT,   // S9: 每页条数(非 URL 状态)
     ready: false,
     view: "home",
     resources: [],
     resQuery: "",
     resTags: new Set(),
+    codePrefixIndex: null,       // S7: 论文号前缀索引,首次需要时构建一次并缓存
+    sugIndex: null,              // S7: 作者/会议/论文号建议索引(一次构建,复用)
   };
 
   // ---- utils ----
@@ -88,8 +106,99 @@
   // 中文标题按码点序, 对本站点英文为主的 title 排序足够)
   const strCmp = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 
+  // S9: 读取持久化的每页条数;非法/缺失回退默认值
+  function readPageSize() {
+    try {
+      const n = parseInt(localStorage.getItem(PAGE_SIZE_KEY) || "", 10);
+      return PAGE_SIZE_OPTIONS.includes(n) ? n : PER_PAGE_DEFAULT;
+    } catch { return PER_PAGE_DEFAULT; }
+  }
+
+  // S8: 作者排序键 —— 取首作者姓氏(去掉机构括号与称谓),空则排末尾
+  function surnameOf(p) {
+    const raw = (p.authors && p.authors[0]) || "";
+    const name = raw.replace(/\([^)]*\)/g, " ").replace(/^(?:Dr|Mr|Mrs|Ms|Prof)\.?\s+/i, "").trim();
+    if (!name) return "";
+    const parts = name.split(/\s+/);
+    return parts[parts.length - 1].toLowerCase();
+  }
+
+  // ---- V2: 尊重系统「减少动态效果」设置 ----
+  // CSS 侧由 @media (prefers-reduced-motion: reduce) 处理;
+  // JS 侧的平滑滚动与数字滚动必须自己判断,否则会覆盖 CSS 的 scroll-behavior。
+  const prefersReducedMotion = () =>
+    window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const scrollBehavior = () => (prefersReducedMotion() ? "auto" : "smooth");
+
+  // ---- V5: 加载态骨架(四个视图同款) ----
+  const SKELETON_COUNT = 8;
+  const skeletonHtml = (n = SKELETON_COUNT) =>
+    `<div class="skeleton-list">${
+      Array.from({ length: n }, () => '<div class="skeleton-card" aria-hidden="true"></div>').join("")
+    }</div>`;
+
+  // ---- V5: 空状态注册表 ----
+  // 按「为什么没有结果」分支,而不是按视图枚举。新增一种空状态只需在这里加一项,
+  // 文案与可执行动作都集中在一处,渲染函数保持通用。
+  // actions[].id 由 bind() 里的一个委托监听器统一分发。
+  const EMPTY_STATES = {
+    "search": {
+      icon: "∅",
+      title: "No papers match this search",
+      desc: "Try different keywords, fewer words, or a paper code such as AP-011.",
+      actions: [{ id: "clear-search", label: "Clear search" }],
+    },
+    "filter": {
+      icon: "∅",
+      title: "No papers match these filters",
+      desc: "This combination of filters returns nothing. Remove one, or clear them all.",
+      actions: [{ id: "clear-filters", label: "Clear all filters" }],
+    },
+    "search+filter": {
+      icon: "∅",
+      title: "No papers match this search within these filters",
+      desc: "Relax the filters or change the keywords.",
+      actions: [
+        { id: "clear-search", label: "Clear search" },
+        { id: "clear-filters", label: "Clear all filters" },
+      ],
+    },
+    "resources-missing": {
+      icon: "∅",
+      title: "Resource list unavailable",
+      desc: "The curated resource list could not be loaded.",
+      actions: [{ id: "reload", label: "Retry" }],
+    },
+    "resources-nomatch": {
+      icon: "∅",
+      title: "No resources match",
+      desc: "Clear a tag or change the keywords to widen the list.",
+      actions: [], // 由调用方按当前激活的 tag / 关键词动态填充
+    },
+    "load-error": {
+      icon: "⚠",
+      title: "Data failed to load",
+      desc: "The paper index could not be fetched. A local HTTP server is required — file:// cannot fetch JSON.",
+      actions: [{ id: "reload", label: "Retry" }],
+    },
+  };
+
+  const emptyHtml = (kind, extra = {}) => {
+    const def = EMPTY_STATES[kind] || EMPTY_STATES["search"];
+    const actions = extra.actions || def.actions;
+    const desc = extra.desc || def.desc;
+    return `<div class="empty-state" data-empty="${esc(kind)}">
+      <div class="empty-icon">${def.icon}</div>
+      <div class="empty-title">${esc(def.title)}</div>
+      <div class="empty-desc">${esc(desc)}</div>
+      ${actions.length ? `<div class="empty-actions">${
+        actions.map((a) => `<button type="button" class="empty-btn" data-empty-act="${esc(a.id)}">${esc(a.label)}</button>`).join("")
+      }</div>` : ""}
+    </div>`;
+  };
+
   function animateValue(el, end, duration = 900) {
-    if (typeof end !== "number" || isNaN(end) || end === 0) {
+    if (typeof end !== "number" || isNaN(end) || end === 0 || prefersReducedMotion()) {
       el.textContent = typeof end === "number" ? end.toLocaleString() : end;
       return;
     }
@@ -118,10 +227,20 @@
 
   // ---- data ----
   function showSkeleton() {
-    $("#results-list").innerHTML = Array(8).fill('<div class="skeleton-card"></div>').join("");
+    const html = skeletonHtml();
+    for (const sel of ["#results-list", "#resources-main"]) {
+      const el = $(sel);
+      if (el) el.innerHTML = html;
+    }
+    const count = $("#results-count");
+    if (count) count.textContent = "Loading…";
   }
 
   async function load() {
+    showSkeleton();
+    // 先按当前 hash 切到目标视图(此时 state.ready 为 false,只切视图不渲染数据),
+    // 这样 #/browse / #/resources 首屏就能看到骨架,而不是先闪一下首页。
+    route();
     try {
       const [pRes, cRes] = await Promise.all([
         fetch("data/papers.json"),
@@ -130,6 +249,40 @@
       if (!pRes.ok) throw new Error("failed to load papers.json");
       state.papers = await pRes.json();
       state.confs = cRes.ok ? await cRes.json() : [];
+      // Award 数据是独立文件 {paper_id: label};缺失/损坏时静默降级为空映射,
+      // 绝不能影响 papers.json 主流程。
+      let awardMap = {};
+      try {
+        const aRes = await fetch("data/awards.json");
+        if (aRes.ok) {
+          const raw = await aRes.json();
+          if (raw && typeof raw === "object" && !Array.isArray(raw)) awardMap = raw;
+        }
+      } catch (e) {
+        console.warn("[awards] unavailable, continuing without badges:", e);
+      }
+      state.awardMap = awardMap;
+      // S4: 作者比对走预构建的 Set(沿用 _hay 的「一次算好挂到记录上」模式),
+      // 避免每次筛选对 authors 数组做 O(n·a) 的 includes 扫描。
+      // 同一次遍历顺便收集各维度的合法值域,供 S1 的 URL 非法值过滤使用。
+      const domains = { region: new Set(), year: new Set(), section: new Set(), event: new Set(), award: new Set(), lang: new Set() };
+      let awardedHits = 0;
+      for (const p of state.papers) {
+        if (!p._authorsSet) p._authorsSet = new Set(p.authors || []);
+        if (p.region) domains.region.add(p.region);
+        if (p.year) domains.year.add(String(p.year));
+        if (p.section_name) domains.section.add(p.section_name);
+        if (p.event) domains.event.add(p.event);
+        if (p.lang) domains.lang.add(p.lang);
+        const label = awardMap[p.id];
+        if (label) { p._award = label; domains.award.add(label); awardedHits += 1; }
+      }
+      const orphanAwards = Object.keys(awardMap).length - awardedHits;
+      if (orphanAwards > 0) {
+        console.warn(`[awards] ${orphanAwards} award id(s) not present in papers.json — ignored`);
+      }
+      state.validDomains = domains;
+      state.authorIndex = null; // 延迟聚合(见 authorCounts)
       // optional curated resource list (drives the Resources view)
       try {
         const rRes = await fetch("data/resources.json");
@@ -142,14 +295,17 @@
       renderStats();
       renderTrending();
       renderConfGrid();
+      publishStats();
       state.ready = true;
       route();
       scheduleIndexBuild();
     } catch (e) {
       console.error(e);
-      $("#results-count").innerHTML =
-        `<span style="color:var(--danger)">Data failed to load: ${esc(e.message)}. Preview via a local HTTP server — file:// cannot fetch JSON.</span>`;
-      $("#results-list").innerHTML = "";
+      $("#results-count").textContent = "Data failed to load";
+      const html = emptyHtml("load-error", { desc: `${e.message}. ${EMPTY_STATES["load-error"].desc}` });
+      $("#results-list").innerHTML = html;
+      const resMain = $("#resources-main");
+      if (resMain) resMain.innerHTML = html;
       toast("Data failed to load");
     }
   }
@@ -182,7 +338,14 @@
   // ---- 首屏动画完成后构建索引(不阻塞首屏渲染) ----
   function scheduleIndexBuild() {
     if (typeof lunr === "undefined") return;
-    const run = () => { if (!state.idx) buildIndex(); };
+    const run = () => {
+      if (state.idx) return;
+      buildIndex();
+      // S1: 深链接可能带着 ?q= 直接进来,此时索引尚未就绪,apply() 走的是子串兜底,
+      // 结果集与索引就绪后的搜索不一致。索引建好后重跑一次,让带查询的视图收敛到
+      // 与「输入框搜索」相同的权威结果集(刷新/复制链接后结果稳定)。
+      if (state.ready && state.query.trim() && state.view === "browse") apply();
+    };
     // 延迟到首屏 count-up 动画(900ms)结束后再构建,
     // 避免 2s+ 的同步索引构建阻塞 rAF 动画与首屏交互;
     // 索引就绪前搜索自动走 haystack 子串兜底。
@@ -238,6 +401,32 @@
     return { list, mode, scores, phraseHits, codeHits };
   }
 
+  // ---- update-history hook ----
+  // 一次 O(n) 遍历把 added_at 聚合为月度统计并发布到全局,供 changelog.js 消费。
+  // 复用已解析的 state.papers,不额外请求/解析 papers.json。
+  function publishStats() {
+    const buckets = new Map();
+    for (const p of state.papers) {
+      const at = p.added_at;
+      if (!at) continue;
+      const month = at.slice(0, 7);
+      let b = buckets.get(month);
+      if (!b) {
+        b = { month, count: 0, last: "", confs: new Set() };
+        buckets.set(month, b);
+      }
+      b.count += 1;
+      const day = at.slice(0, 10);
+      if (day > b.last) b.last = day;
+      if (p.conference) b.confs.add(p.conference);
+    }
+    const monthly = [...buckets.values()]
+      .sort((a, b) => strCmp(b.month, a.month))
+      .map((b) => ({ month: b.month, count: b.count, last: b.last, confs: b.confs.size }));
+    window.ClinProcStats = { monthly, total: state.papers.length };
+    document.dispatchEvent(new CustomEvent("clinproc:stats"));
+  }
+
   // ---- stats / trending ----
   function renderStats() {
     const ps = state.papers;
@@ -282,6 +471,8 @@
   };
 
   // ---- home: conference cards ----
+  // 已收录的卡片进入 Tab 序列(role=button + tabindex=0),键盘激活走
+  // bind() 里的 [data-key-act] 委托监听;未收录的卡片不可交互,不进 Tab 序列。
   function renderConfGrid() {
     const grid = $("#conf-grid");
     grid.innerHTML = state.confs.map((c) => {
@@ -289,7 +480,10 @@
       const status = c.implemented
         ? `<div class="conf-status ready">● indexed</div>`
         : `<div class="conf-status todo">○ planned</div>`;
-      return `<div class="conf-card tint-${c.tint} ${c.implemented ? "" : "disabled"}" data-conf="${esc(c.code)}">
+      const a11y = c.implemented
+        ? `role="button" tabindex="0" data-key-act aria-label="Browse ${esc(c.name)} papers"`
+        : `role="button" aria-disabled="true"`;
+      return `<div class="conf-card tint-${c.tint} ${c.implemented ? "" : "disabled"}" data-conf="${esc(c.code)}" ${a11y}>
         <div class="conf-name">${esc(c.name)}</div>
         ${status}
         <div class="conf-desc">${esc(CONF_DESC[c.code] || "Regional user-group proceedings.")}</div>
@@ -309,7 +503,7 @@
   function renderResources() {
     const main = $("#resources-main");
     if (!state.resources.length) {
-      main.innerHTML = `<div class="empty-state"><div class="empty-icon">∅</div>Resource list not loaded.</div>`;
+      main.innerHTML = emptyHtml("resources-missing");
       return;
     }
     const q = state.resQuery.trim().toLowerCase();
@@ -327,7 +521,7 @@
     for (const r of state.resources) for (const t of r.tags || []) tagMap[t] = (tagMap[t] || 0) + 1;
     const chipBox = $("#res-tag-chips");
     chipBox.innerHTML = Object.entries(tagMap).sort((a, b) => b[1] - a[1]).map(([t, c]) =>
-      `<span class="chip ${tags.has(t) ? "active" : ""}" data-tag="${esc(t)}">${esc(t)}<span class="chip-count">${c}</span></span>`).join("");
+      `<span class="chip ${tags.has(t) ? "active" : ""}" data-tag="${esc(t)}" role="button" tabindex="0" data-key-act aria-pressed="${tags.has(t)}">${esc(t)}<span class="chip-count">${c}</span></span>`).join("");
     chipBox.querySelectorAll(".chip").forEach((ch) => ch.addEventListener("click", () => {
       const t = ch.dataset.tag;
       if (tags.has(t)) tags.delete(t); else tags.add(t);
@@ -335,7 +529,10 @@
     }));
 
     if (!items.length) {
-      main.innerHTML = `<div class="empty-state"><div class="empty-icon">∅</div>No resources match. Clear some tags or change keywords.</div>`;
+      const actions = [];
+      if (tags.size) actions.push({ id: "clear-res-tags", label: `Clear ${tags.size} tag${tags.size === 1 ? "" : "s"}` });
+      if (q) actions.push({ id: "clear-res-query", label: "Clear keywords" });
+      main.innerHTML = emptyHtml("resources-nomatch", { actions });
       return;
     }
 
@@ -359,36 +556,86 @@
   }
 
   // ---- browse: conference tab strip (HF-style secondary nav) ----
+  // S2: 会议为多选。tab 点击 = 切换该会议(不是替换);「All conferences」= 清空。
+  // active 判定 = 集合包含;计数与 tint 保持原样。
   function renderTabs() {
     const bar = $("#conf-tabs");
     const items = [{ key: "", label: "All conferences", count: state.papers.length }]
       .concat(state.confs.filter((c) => c.implemented).map((c) => ({
         key: c.code, label: c.name, count: c.count, tint: c.tint,
       })));
-    const active = [...state.filters.conf][0] || "";
-    bar.innerHTML = items.map((it) =>
-      `<button class="conf-tab ${it.key === active ? "active" : ""} ${it.tint !== undefined ? "tint-" + it.tint : ""}" data-key="${esc(it.key)}">
+    const conf = state.filters.conf;
+    bar.innerHTML = items.map((it) => {
+      const on = it.key === "" ? conf.size === 0 : conf.has(it.key);
+      return `<button class="conf-tab ${on ? "active" : ""} ${it.tint !== undefined ? "tint-" + it.tint : ""}" data-key="${esc(it.key)}" aria-pressed="${on}">
         ${esc(it.label)}<span class="chip-count">${(it.count || 0).toLocaleString()}</span>
-      </button>`).join("");
+      </button>`;
+    }).join("");
     bar.querySelectorAll(".conf-tab").forEach((tab) => {
       tab.addEventListener("click", () => {
-        location.hash = tab.dataset.key ? `#/browse/${tab.dataset.key}` : "#/browse";
+        const key = tab.dataset.key;
+        if (!key) state.filters.conf = new Set();
+        else if (state.filters.conf.has(key)) state.filters.conf.delete(key);
+        else state.filters.conf.add(key);
+        state.page = 1;
+        urlPush = true;
+        renderTabs(); renderFilters(); apply();
       });
     });
   }
 
   // ---- filters (cascading) ----
+  // 所有维度都是一次线性遍历;excludeDim 用于计算该维度的级联计数(排除自身)。
+  // author 用记录上的 _authorsSet 求交集,避免嵌套扫描。
+  function matchOne(p, excludeDim) {
+    if (excludeDim !== "conf" && state.filters.conf.size && !state.filters.conf.has(p.conference)) return false;
+    if (excludeDim !== "region" && state.filters.region.size && !state.filters.region.has(p.region)) return false;
+    if (excludeDim !== "year" && state.filters.year.size && !state.filters.year.has(String(p.year))) return false;
+    if (excludeDim !== "section" && state.filters.section.size && !state.filters.section.has(p.section_name)) return false;
+    if (excludeDim !== "event" && state.filters.event.size && !state.filters.event.has(p.event)) return false;
+    if (excludeDim !== "award" && state.filters.award.size && !state.filters.award.has(p._award || "")) return false;
+    if (excludeDim !== "lang" && state.filters.lang.size && !state.filters.lang.has(p.lang)) return false;
+    if (excludeDim !== "author" && state.filters.author.size) {
+      const set = p._authorsSet || (p._authorsSet = new Set(p.authors || []));
+      let hit = false;
+      for (const a of state.filters.author) if (set.has(a)) { hit = true; break; }
+      if (!hit) return false;
+    }
+    if (excludeDim !== "pdf" && state.onlyPdf && !p.pdf_url) return false;
+    return true;
+  }
+
   function getFilteredPapers(excludeDim) {
-    return state.papers.filter((p) => {
-      if (excludeDim !== "conf" && state.filters.conf.size && !state.filters.conf.has(p.conference)) return false;
-      if (excludeDim !== "region" && state.filters.region.size && !state.filters.region.has(p.region)) return false;
-      if (excludeDim !== "year" && state.filters.year.size && !state.filters.year.has(String(p.year))) return false;
-      if (excludeDim !== "section" && state.filters.section.size && !state.filters.section.has(p.section_name)) return false;
-      return true;
-    });
+    return state.papers.filter((p) => matchOne(p, excludeDim));
+  }
+
+  // S4: 作者 -> 论文数 聚合只做一次(数据加载后不变),之后所有渲染复用。
+  function authorCounts() {
+    if (state.authorIndex) return state.authorIndex;
+    const map = new Map();
+    for (const p of state.papers) {
+      if (!p.authors || !p.authors.length) continue;
+      const seen = p._authorsSet || (p._authorsSet = new Set(p.authors));
+      for (const a of seen) map.set(a, (map.get(a) || 0) + 1);
+    }
+    state.authorIndex = map;
+    return map;
   }
 
   function renderFilters() {
+    // S3: event 组可见性由「当前会议范围」决定(浏览 phuse-* 时显示,纯非 PHUSE 会议隐藏);
+    // 不用最终结果集判断,否则搜索无命中时会误判为「无 event 数据」而清掉 URL 里的 event。
+    const eventGroup = $("#filter-event")?.closest(".filter-group");
+    const confScopeHasEvent = state.papers.some(
+      (p) => p.event && (!state.filters.conf.size || state.filters.conf.has(p.conference)),
+    );
+    if (!confScopeHasEvent && state.filters.event.size) state.filters.event = new Set();
+    // 计数仍按级联口径(排除 event 自身)
+    const eventMap = {};
+    if (confScopeHasEvent) {
+      for (const p of getFilteredPapers("event")) if (p.event) eventMap[p.event] = (eventMap[p.event] || 0) + 1;
+    }
+
     const regionBase = getFilteredPapers("region");
     const regionMap = {};
     for (const p of regionBase) regionMap[p.region || "Other"] = (regionMap[p.region || "Other"] || 0) + 1;
@@ -410,14 +657,136 @@
       key: k, label: k, count: v,
     })).sort((a, b) => b.count - a.count), state.filters.section);
 
+    if (eventGroup) {
+      const wasHidden = eventGroup.hidden;
+      eventGroup.hidden = !confScopeHasEvent;
+      if (confScopeHasEvent && wasHidden) eventGroup.classList.remove("collapsed"); // 首次出现时展开
+      if (confScopeHasEvent) {
+        const items = Object.entries(eventMap).map(([k, v]) => ({ key: k, label: k, count: v }))
+          .sort((a, b) => b.count - a.count);
+        // 已选中但当前被其它筛选归零的 event 仍要显示,便于取消
+        for (const k of state.filters.event) {
+          if (!items.some((it) => it.key === k)) items.unshift({ key: k, label: k, count: 0 });
+        }
+        renderChips("#filter-event", items, state.filters.event);
+      } else {
+        $("#filter-event").innerHTML = "";
+      }
+    }
+
+    // Award 组:可见性同样由「当前会议范围内是否存在获奖论文」决定;
+    // 隐藏时清空已选 award,避免 URL 里残留不可见条件。计数按级联口径(排除 award 自身)。
+    const awardGroup = $("#filter-award")?.closest(".filter-group");
+    const confScopeHasAward = state.papers.some(
+      (p) => p._award && (!state.filters.conf.size || state.filters.conf.has(p.conference)),
+    );
+    if (!confScopeHasAward && state.filters.award.size) state.filters.award = new Set();
+    const awardMap2 = {};
+    if (confScopeHasAward) {
+      for (const p of getFilteredPapers("award")) if (p._award) awardMap2[p._award] = (awardMap2[p._award] || 0) + 1;
+    }
+    if (awardGroup) {
+      const wasHidden = awardGroup.hidden;
+      awardGroup.hidden = !confScopeHasAward;
+      if (confScopeHasAward && wasHidden) awardGroup.classList.remove("collapsed"); // 首次出现时展开
+      if (confScopeHasAward) {
+        const items = Object.entries(awardMap2).map(([k, v]) => ({ key: k, label: k, count: v }))
+          .sort((a, b) => b.count - a.count);
+        for (const k of state.filters.award) {
+          if (!items.some((it) => it.key === k)) items.unshift({ key: k, label: k, count: 0 });
+        }
+        renderChips("#filter-award", items, state.filters.award);
+      } else {
+        $("#filter-award").innerHTML = "";
+      }
+    }
+
+    // S5: 语言维度(值固定为数据实际出现的 en/zh/ja,计数级联)
+    const langBase = getFilteredPapers("lang");
+    const langMap = {};
+    for (const p of langBase) if (p.lang) langMap[p.lang] = (langMap[p.lang] || 0) + 1;
+    renderChips("#filter-lang", Object.entries(langMap).map(([k, v]) => ({
+      key: k, label: LANG_LABEL[k] || k, count: v,
+    })).sort((a, b) => b.count - a.count), state.filters.lang);
+
+    // S4: 作者组件(Top-N + 搜索框)
+    renderAuthorChips();
+
+    // S5: PDF 开关的选中态与当前可见集合计数
+    const pdfToggle = $("#filter-pdf");
+    if (pdfToggle) {
+      pdfToggle.setAttribute("aria-pressed", state.onlyPdf ? "true" : "false");
+      pdfToggle.classList.toggle("active", state.onlyPdf);
+    }
+
     updateFilterGroupCounts();
   }
 
+  // S4: 作者 chip。默认按论文数降序取 Top-N;搜索时在完整作者索引上过滤。
+  // 计数采用级联口径:排除 author 自身后,统计每个作者在当前其它筛选下的论文数,
+  // 与 region/year 等维度一致。搜索词不会缩小计数口径(S4 要求能搜到全部 11k 作者)。
+  function renderAuthorChips() {
+    const box = $("#filter-author");
+    if (!box) return;
+    const globalCounts = authorCounts();          // 全量作者(用于搜索命中与排序)
+    const q = state.authorQuery.trim().toLowerCase();
+    // 仅当存在「其它维度」筛选时才需要重算级联计数;否则直接复用全量聚合,
+    // 避免每次渲染都对 17k 条记录重扫一遍(性能预算)。
+    const otherActive = state.filters.conf.size || state.filters.region.size ||
+      state.filters.year.size || state.filters.section.size ||
+      state.filters.event.size || state.filters.award.size ||
+      state.filters.lang.size || state.filters.author.size || state.onlyPdf;
+    let countOf;
+    if (otherActive) {
+      const base = getFilteredPapers("author"); // 排除自身 → 级联计数口径
+      const cascCounts = new Map();
+      for (const p of base) {
+        const set = p._authorsSet || (p._authorsSet = new Set(p.authors || []));
+        for (const a of set) cascCounts.set(a, (cascCounts.get(a) || 0) + 1);
+      }
+      countOf = (a) => (cascCounts.has(a) ? cascCounts.get(a) : 0);
+    } else {
+      countOf = (a) => globalCounts.get(a) || 0;
+    }
+
+    let candidates;
+    if (q) {
+      candidates = [...globalCounts.keys()].filter((a) => a.toLowerCase().includes(q));
+    } else {
+      candidates = [...globalCounts.keys()]
+        .sort((a, b) => (countOf(b) - countOf(a)) || strCmp(a, b))
+        .slice(0, TOP_AUTHORS);
+    }
+    const arr = candidates
+      .map((a) => ({ key: a, label: a, count: countOf(a), global: globalCounts.get(a) || 0 }))
+      .filter((x) => x.count > 0 || state.filters.author.has(x.key));
+    if (q) arr.sort((a, b) => b.count - a.count || b.global - a.global || strCmp(a.key, b.key));
+
+    const truncated = q && arr.length > AUTHOR_RESULT_CAP;
+    const shown = truncated ? arr.slice(0, AUTHOR_RESULT_CAP) : arr;
+    const hint = $("#filter-author-hint");
+    if (hint) {
+      hint.textContent = q
+        ? (arr.length ? `${arr.length} author${arr.length === 1 ? "" : "s"}${truncated ? ` · showing first ${AUTHOR_RESULT_CAP}` : ""}` : "no matching authors")
+        : `Top ${Math.min(TOP_AUTHORS, globalCounts.size)} by paper count · search to see all`;
+    }
+    // 已选但不在当前展示窗口里的作者,补一个 chip 以便取消
+    const shownKeys = new Set(shown.map((x) => x.key));
+    const extra = [...state.filters.author]
+      .filter((k) => !shownKeys.has(k))
+      .map((k) => ({ key: k, label: k, count: countOf(k) }));
+    renderChips("#filter-author", extra.concat(shown), state.filters.author);
+  }
+
   function updateFilterGroupCounts() {
-    for (const [dim, sel] of [["region", "#filter-region"], ["year", "#filter-year"], ["section", "#filter-section"]]) {
+    for (const [dim, sel] of [
+      ["region", "#filter-region"], ["year", "#filter-year"], ["section", "#filter-section"],
+      ["event", "#filter-event"], ["award", "#filter-award"],
+      ["author", "#filter-author"], ["lang", "#filter-lang"], ["pdf", "#filter-pdf"],
+    ]) {
       const group = document.querySelector(sel)?.closest(".filter-group");
       if (!group) continue;
-      const count = state.filters[dim].size;
+      const count = dim === "pdf" ? (state.onlyPdf ? 1 : 0) : state.filters[dim].size;
       const badge = group.querySelector(".filter-active-count");
       if (badge) {
         badge.textContent = count > 0 ? count : "";
@@ -434,20 +803,31 @@
     const bar = $("#filter-active-bar");
     if (!bar) return;
     const tags = [];
-    const dimLabels = { conf: "Conference", region: "Region", year: "Year", section: "Topic" };
+    const dimLabels = {
+      conf: "Conference", region: "Region", year: "Year", section: "Topic",
+      event: "Event", award: "Award", author: "Author", lang: "Language",
+    };
     const nameOf = (dim, key) => dim === "conf"
-      ? (state.confs.find((c) => c.code === key)?.name || key) : key;
+      ? (state.confs.find((c) => c.code === key)?.name || key)
+      : dim === "lang" ? (LANG_LABEL[key] || key) : key;
     for (const [dim, label] of Object.entries(dimLabels)) {
       for (const key of state.filters[dim]) {
-        tags.push(`<span class="filter-tag" data-dim="${dim}" data-key="${esc(key)}"><span class="filter-tag-cat">${label}:</span>${esc(nameOf(dim, key))} ×</span>`);
+        tags.push(`<span class="filter-tag" data-dim="${dim}" data-key="${esc(key)}" role="button" tabindex="0" data-key-act aria-label="Remove ${label} filter ${esc(nameOf(dim, key))}"><span class="filter-tag-cat">${label}:</span>${esc(nameOf(dim, key))} ×</span>`);
       }
+    }
+    if (state.onlyPdf) {
+      tags.push(`<span class="filter-tag" data-dim="pdf" role="button" tabindex="0" data-key-act aria-label="Remove PDF-only filter"><span class="filter-tag-cat">PDF:</span>Only ×</span>`);
     }
     bar.innerHTML = tags.join("");
     bar.querySelectorAll(".filter-tag").forEach((tag) => {
       tag.addEventListener("click", () => {
         const dim = tag.dataset.dim, key = tag.dataset.key;
-        if (dim === "conf") location.hash = "#/browse";
-        else { state.filters[dim].delete(key); state.page = 1; renderFilters(); apply(); }
+        urlPush = true;
+        if (dim === "conf") { state.filters.conf.delete(key); }
+        else if (dim === "pdf") { state.onlyPdf = false; }
+        else { state.filters[dim].delete(key); }
+        state.page = 1;
+        renderTabs(); renderFilters(); apply();
       });
     });
   }
@@ -456,15 +836,17 @@
     const el = $(selector);
     if (!items.length) { el.innerHTML = `<span style="font-size:12px;color:var(--text-faint)">no data</span>`; return; }
     el.innerHTML = items.map((it) => {
-      const active = activeSet.has(it.key) ? "active" : "";
+      const on = activeSet.has(it.key);
+      const active = on ? "active" : "";
       const label = it.label.length > 26 ? it.label.slice(0, 25) + "…" : it.label;
-      return `<span class="chip ${active}" data-key="${esc(it.key)}">${esc(label)}<span class="chip-count">${it.count.toLocaleString()}</span></span>`;
+      return `<span class="chip ${active}" data-key="${esc(it.key)}" role="button" tabindex="0" data-key-act aria-pressed="${on}">${esc(label)}<span class="chip-count">${it.count.toLocaleString()}</span></span>`;
     }).join("");
     el.querySelectorAll(".chip").forEach((chip) => {
       chip.addEventListener("click", () => {
         const k = chip.dataset.key;
         if (activeSet.has(k)) activeSet.delete(k); else activeSet.add(k);
         state.page = 1;
+        urlPush = true;
         renderFilters();
         apply();
       });
@@ -487,13 +869,7 @@
       }
     }
 
-    list = list.filter((p) => {
-      if (state.filters.conf.size && !state.filters.conf.has(p.conference)) return false;
-      if (state.filters.region.size && !state.filters.region.has(p.region)) return false;
-      if (state.filters.year.size && !state.filters.year.has(String(p.year))) return false;
-      if (state.filters.section.size && !state.filters.section.has(p.section_name)) return false;
-      return true;
-    });
+    list = list.filter((p) => matchOne(p, null));
 
     list = [...list];
     const sort = state.sort;
@@ -507,10 +883,29 @@
       list.sort((a, b) => (a.year || 0) - (b.year || 0) || strCmp(a.title, b.title));
     } else if (sort === "title") {
       list.sort((a, b) => strCmp(a.title || "", b.title || ""));
+    } else if (sort === "author") {
+      // S8: 首作者姓氏排序,无作者排末尾,同姓按标题(稳定)
+      list.sort((a, b) => {
+        const ka = surnameOf(a), kb = surnameOf(b);
+        if (!ka !== !kb) return ka ? -1 : 1;
+        return strCmp(ka, kb) || strCmp(a.title || "", b.title || "");
+      });
+    } else if (sort === "conference") {
+      // S8: 会议名 → 年份降序 → 标题(稳定)
+      list.sort((a, b) =>
+        strCmp((a.conference_name || "").toLowerCase(), (b.conference_name || "").toLowerCase()) ||
+        (b.year || 0) - (a.year || 0) || strCmp(a.title || "", b.title || ""));
+    } else if (sort === "recent") {
+      // S8: 收录时间降序(ISO 串可直接比较),缺失排末尾 → 标题(稳定)
+      list.sort((a, b) => strCmp(b.added_at || "", a.added_at || "") || strCmp(a.title || "", b.title || ""));
     }
 
     renderResults(list, q, search);
     updateFilterCount();
+    if (state.view === "browse") {
+      state.page = Math.min(state.page, Math.ceil(list.length / state.perPage) || 1);
+      syncUrl();
+    }
   }
 
   function scoreOf(p, search) {
@@ -540,14 +935,16 @@
     }
     countEl.innerHTML = label;
 
-    const pages = Math.ceil(list.length / PER_PAGE) || 1;
+    const pages = Math.ceil(list.length / state.perPage) || 1;
     if (state.page > pages) state.page = 1;
-    const start = (state.page - 1) * PER_PAGE;
-    const slice = list.slice(start, start + PER_PAGE);
+    const start = (state.page - 1) * state.perPage;
+    const slice = list.slice(start, start + state.perPage);
 
     const box = $("#results-list");
     if (!slice.length) {
-      box.innerHTML = `<div class="empty-state"><div class="empty-icon">∅</div>No matching papers.<br>Try different keywords, a paper code (e.g. AP-011), or clear some filters.</div>`;
+      // 按「为什么没结果」分支:纯搜索 / 纯筛选 / 搜索+筛选,文案与动作各不相同
+      const kind = q ? (hasActiveFilters() ? "search+filter" : "search") : "filter";
+      box.innerHTML = emptyHtml(kind);
       $("#pager").hidden = true;
       return;
     }
@@ -574,6 +971,7 @@
           <span class="badge badge-conf">${esc(p.conference_name)}</span>
           ${p.section_name ? `<span class="badge badge-section">${esc(p.section_name)}</span>` : ""}
           ${p.year ? `<span class="badge badge-year">${p.year}</span>` : ""}
+          ${p._award ? `<span class="badge badge-award">${esc(p._award)}</span>` : ""}
           <span class="paper-code">${esc(p.paper_code)}</span>
           <span class="paper-pdf ${p.pdf_url ? "" : "nopdf"}">${pdfIcon}${p.pdf_url ? "PDF" : "Source page"}</span>
         </div>
@@ -597,27 +995,109 @@
     pager.querySelectorAll("button[data-go]").forEach((b) => {
       b.addEventListener("click", () => {
         state.page = Number(b.dataset.go);
+        urlPush = true;
         apply();
-        document.getElementById("results").scrollIntoView({ behavior: "smooth", block: "start" });
+        document.getElementById("results").scrollIntoView({ behavior: scrollBehavior(), block: "start" });
       });
     });
   }
 
   function hasActiveFilters() {
     return state.filters.conf.size || state.filters.region.size ||
-      state.filters.year.size || state.filters.section.size;
+      state.filters.year.size || state.filters.section.size ||
+      state.filters.event.size || state.filters.award.size ||
+      state.filters.author.size ||
+      state.filters.lang.size || (state.onlyPdf ? 1 : 0);
   }
 
   function updateFilterCount() {
     const count = state.filters.conf.size + state.filters.region.size +
-      state.filters.year.size + state.filters.section.size;
+      state.filters.year.size + state.filters.section.size +
+      state.filters.event.size + state.filters.award.size +
+      state.filters.author.size +
+      state.filters.lang.size + (state.onlyPdf ? 1 : 0);
     document.querySelectorAll("#filter-count, #filter-count-mobile").forEach((el) => {
       if (count > 0) { el.textContent = count; el.classList.add("visible"); }
       else { el.classList.remove("visible"); el.textContent = ""; }
     });
   }
 
-  // ---- routing ----
+  // ---- S1: 状态 <-> URL ----
+  // 单向数据流:用户动作先改 state -> syncUrl() 写 hash(replaceState,不产生历史),
+  // hashchange(前进/后退/手动改地址) -> route() -> routeFromUrl() 解析回 state。
+  // 非 browse 视图不写 query,favorites/resources 保持裸 hash。
+  const UrlState = () => window.ClinProcUrl;
+
+  function snapshotState() {
+    return {
+      view: state.view,
+      conf: [...state.filters.conf],
+      q: state.query,
+      sort: state.sort,
+      page: state.page,
+      pdf: state.onlyPdf,
+      filters: {
+        region: [...state.filters.region],
+        year: [...state.filters.year],
+        section: [...state.filters.section],
+        event: [...state.filters.event],
+        award: [...state.filters.award],
+        author: [...state.filters.author],
+        lang: [...state.filters.lang],
+      },
+    };
+  }
+
+  // 写 URL。默认 replaceState(打字/翻页等连续动作不压历史);
+  // 离散动作(切 chip / 换 tab / 改排序 / 开关 PDF)前把 urlPush 置 true,
+  // 则压一条历史,使浏览器「后退/前进」能逐步回退筛选状态(S1 验收)。
+  let urlPush = false;
+  let lastHandledHash = null; // onLocationChange 去重:同一 hash 只渲染一次
+  function syncUrl() {
+    const us = UrlState();
+    if (!us) return;
+    const next = us.stringify(snapshotState());
+    const cur = location.hash || "#/";
+    const push = urlPush; urlPush = false;
+    if (next === cur) return;
+    try {
+      history[push ? "pushState" : "replaceState"](null, "", next);
+      lastHandledHash = next; // 已渲染的就是这个状态,抑制随后可能出现的重复事件
+    } catch { location.hash = next; }
+  }
+
+  // 构造 browse 视图的完整 hash(含 query),用于跨视图导航(会压一条历史)。
+  function browseHash() {
+    const us = UrlState();
+    if (!us) return "#/browse";
+    return us.stringify({ ...snapshotState(), view: "browse" });
+  }
+
+  // 解析 URL 回 state。非法值(未知会议/非数字页码/未知 sort)被忽略而非报错。
+  function applyUrlState(parsed) {
+    const validConf = new Set(state.confs.filter((c) => c.implemented).map((c) => c.code));
+    // 数据加载完成前 confs 为空:先接受路径里的值,等 load 后再裁剪;
+    // 这里只要非空就设置,后续 renderTabs 会用有效集合判定。
+    state.filters.conf = new Set(
+      (parsed.conf || []).filter((c) => validConf.size === 0 || validConf.has(c)),
+    );
+    state.filters.region = new Set(parsed.filters.region || []);
+    state.filters.year = new Set(parsed.filters.year || []);
+    state.filters.section = new Set(parsed.filters.section || []);
+    state.filters.event = new Set(parsed.filters.event || []);
+    state.filters.award = new Set(parsed.filters.award || []);
+    state.filters.author = new Set(parsed.filters.author || []);
+    state.filters.lang = new Set(parsed.filters.lang || []);
+    state.onlyPdf = !!parsed.pdf;
+    state.query = parsed.q || "";
+    const SORTS = (UrlState() && UrlState().SORTS) || ["relevance", "year-desc", "year-asc", "title", "author", "conference", "recent"];
+    state.sort = SORTS.includes(parsed.sort) ? parsed.sort : "year-desc";
+    state.page = Number.isFinite(parsed.page) && parsed.page > 0 ? parsed.page : 1;
+    syncSearchInputs(state.query);
+    const sel = $("#sort"); if (sel) sel.value = state.sort;
+    const pdfBtn = $("#filter-pdf");
+    if (pdfBtn) { pdfBtn.setAttribute("aria-pressed", state.onlyPdf ? "true" : "false"); pdfBtn.classList.toggle("active", state.onlyPdf); }
+  }
   let pendingScroll = null;
   function showView(view) {
     if (state.view === view) return;
@@ -638,36 +1118,329 @@
     window.scrollTo({ top: 0 });
   }
 
+  // 把解析出的 URL 值裁剪到数据里真实存在的值域(非法值忽略)。
+  // confs 尚未加载时(首屏)先放行,加载完成后 route() 会再跑一次。
+  function sanitizeParsed(parsed) {
+    // 防御:urlstate.js 未加载时 route() 会传入极简兜底对象,filters 可能缺失/不完整;
+    // 先补齐为规范结构,避免后续读 undefined.length 崩溃(兜底路径必须能安全降级)。
+    if (!parsed) parsed = { view: "home", conf: [], filters: {} };
+    const f = (parsed.filters = parsed.filters || {});
+    for (const k of ["region", "year", "section", "event", "award", "author", "lang"]) {
+      if (!Array.isArray(f[k])) f[k] = [];
+    }
+    if (!state.validDomains) return parsed;
+    const d = state.validDomains;
+    const keep = (arr, set) => (arr || []).filter((v) => set.has(v));
+    f.region = keep(f.region, d.region);
+    f.year = keep(f.year, d.year);
+    f.section = keep(f.section, d.section);
+    f.event = keep(f.event, d.event);
+    f.award = keep(f.award, d.award);
+    f.lang = keep(f.lang, d.lang);
+    // author 用聚合索引校验(索引在需要时才构建)
+    if (f.author.length) {
+      const counts = authorCounts();
+      f.author = f.author.filter((a) => counts.has(a));
+    }
+    return parsed;
+  }
+
   function route() {
-    const h = location.hash || "#/";
-    if (/^#\/favorites/.test(h)) { // favorites module renders its own content
+    lastHandledHash = location.hash || "#/"; // 直接调用 route() 时也同步去重标记
+    const us = UrlState();
+    const parsed = sanitizeParsed(us ? us.parse(location.hash) : {
+      view: "home", conf: [],
+      filters: { region: [], year: [], section: [], event: [], award: [], author: [], lang: [] },
+    });
+    if (parsed.view === "favorites") { // favorites module renders its own content
       showView("favorites");
       return;
     }
-    if (/^#\/resources/.test(h)) {
+    if (parsed.view === "resources") {
       showView("resources");
       if (state.ready) renderResources();
       return;
     }
-    const m = h.match(/^#\/browse(?:\/([\w.-]+))?/);
-    if (m) {
+    if (parsed.view === "browse") {
       showView("browse");
-      const code = m[1] && state.confs.some((c) => c.code === m[1]) ? m[1] : "";
-      state.filters.conf = code ? new Set([code]) : new Set();
-      state.page = 1;
-      renderTabs();
-      renderFilters();
-      if (state.ready) apply();
+      applyUrlState(parsed);
+      // 数据未就绪时只切视图 + 回填输入(骨架屏已由 showSkeleton 注入),
+      // 避免渲染出「All conferences 0」这类空态闪烁;数据到达后 route() 会再跑一次。
+      if (state.ready) {
+        renderTabs();
+        renderFilters();
+        apply();
+      }
     } else {
       showView("home");
       if (pendingScroll) {
         const id = pendingScroll; pendingScroll = null;
-        requestAnimationFrame(() => document.getElementById(id)?.scrollIntoView({ behavior: "smooth" }));
+        requestAnimationFrame(() => document.getElementById(id)?.scrollIntoView({ behavior: scrollBehavior() }));
       }
     }
   }
 
+  // ---- V5: 空状态动作分发 ----
+  // 新增筛选维度只需改这一处;URL 同步由 apply() 统一处理。
+  function resetFilters() {
+    state.filters = {
+      conf: new Set(), region: new Set(), year: new Set(),
+      section: new Set(), event: new Set(), award: new Set(),
+      author: new Set(), lang: new Set(),
+    };
+    state.onlyPdf = false;
+  }
+
+  function runEmptyAction(id) {
+    switch (id) {
+      case "clear-search":
+        state.query = ""; syncSearchInputs("");
+        state.page = 1;
+        // 搜索会把排序切到 relevance;若清空后已无任何筛选,同样回到裸 #/browse。
+        if (!hasActiveFilters()) {
+          state.sort = "year-desc";
+          const sortSel = $("#sort"); if (sortSel) sortSel.value = state.sort;
+        }
+        if (state.view === "browse") apply();
+        break;
+      case "clear-filters":
+        resetFilters();
+        state.page = 1;
+        renderTabs(); renderFilters(); apply();
+        break;
+      case "clear-res-tags":
+        state.resTags.clear(); renderResources();
+        break;
+      case "clear-res-query": {
+        const input = $("#search-resources"), clear = $("#search-clear-resources");
+        state.resQuery = "";
+        if (input) input.value = "";
+        if (clear) clear.hidden = true;
+        renderResources();
+        break;
+      }
+      case "reload":
+        location.reload();
+        break;
+      default:
+        break;
+    }
+  }
+
   // ---- events ----
+  // hashchange 与 popstate 共用入口:同一 hash 只处理一次,避免双重渲染。
+  function onLocationChange() {
+    const h = location.hash || "#/";
+    if (h === lastHandledHash) return;
+    lastHandledHash = h;
+    route();
+  }
+
+  // ---- S7: 搜索历史 + 搜索建议 ----
+  // 历史:独立 key,最多 10 条,去重,最新在前;建议:≥2 字符时给出
+  // 作者 / 会议 / 论文号前缀,索引一次构建后缓存(不每按键全扫 17787)。
+  const HISTORY_KEY = "clinproc-search-history";
+  const HISTORY_MAX = 10;
+  const SUG_MIN_CHARS = 2;
+  const SUG_DEBOUNCE = 170;
+  const KIND_LABEL = { author: "Author", conference: "Conf", code: "Code" };
+
+  function readHistory() {
+    try {
+      const raw = JSON.parse(localStorage.getItem(HISTORY_KEY) || "[]");
+      if (!Array.isArray(raw)) return [];
+      const seen = new Set(), out = [];
+      for (const x of raw) {
+        if (typeof x !== "string") continue;
+        const v = x.trim();
+        const k = v.toLowerCase();
+        if (!v || seen.has(k)) continue;
+        seen.add(k); out.push(v);
+        if (out.length >= HISTORY_MAX) break;
+      }
+      return out;
+    } catch { return []; }
+  }
+  function writeHistory(arr) {
+    try { localStorage.setItem(HISTORY_KEY, JSON.stringify(arr.slice(0, HISTORY_MAX))); } catch { /* storage blocked */ }
+  }
+  // 记录一次已执行的搜索:去重、最新在前;若最新项是新值的前缀则用新值替换(避免半截词堆积)
+  function recordHistory(q) {
+    const v = String(q || "").trim();
+    if (v.length < 2) return;
+    const lower = v.toLowerCase();
+    let arr = readHistory().filter((x) => x.toLowerCase() !== lower);
+    if (arr.length && lower.startsWith(arr[0].toLowerCase())) arr.shift();
+    arr.unshift(v);
+    writeHistory(arr);
+  }
+
+  // 论文号前缀索引:排序后的全小写数组 + 二分前缀定位,避免逐按键线性扫描
+  function buildSugIndex() {
+    if (state.sugIndex) return state.sugIndex;
+    const counts = authorCounts();
+    const authors = [];
+    for (const [name, count] of counts) authors.push({ name, count, lower: name.toLowerCase() });
+    const confs = state.confs.map((c) => ({ code: c.code, name: c.name, lower: (c.name + " " + c.code).toLowerCase() }));
+    const codes = state.papers
+      .map((p) => p.paper_code)
+      .filter(Boolean)
+      .map((c) => ({ low: c.toLowerCase(), display: c }))
+      .sort((a, b) => strCmp(a.low, b.low));
+    state.sugIndex = { authors, confs, codes };
+    return state.sugIndex;
+  }
+  function lowerBound(arr, val) {
+    let lo = 0, hi = arr.length;
+    while (lo < hi) { const m = (lo + hi) >> 1; if (arr[m].low < val) lo = m + 1; else hi = m; }
+    return lo;
+  }
+  function getSuggestions(q) {
+    const s = buildSugIndex();
+    const lq = q.toLowerCase();
+    const out = [];
+    // 作者:子串命中,按收录论文数降序取前 4(全量作者已缓存,单次扫描约 11k 串,亚毫秒级)
+    const aHits = [];
+    for (const a of s.authors) if (a.lower.includes(lq)) aHits.push(a);
+    aHits.sort((x, y) => (y.count - x.count) || strCmp(x.lower, y.lower));
+    for (const a of aHits.slice(0, 4)) {
+      const clean = a.name.replace(/\([^)]*\)/g, " ").replace(/\s+/g, " ").trim() || a.name;
+      out.push({ type: "author", value: clean, label: a.name, meta: `${a.count} papers` });
+    }
+    // 会议:代码或名称命中,取前 3
+    let cn = 0;
+    for (const c of s.confs) {
+      if (cn >= 3) break;
+      if (c.lower.includes(lq)) { out.push({ type: "conference", value: c.name, label: c.name, meta: c.code }); cn++; }
+    }
+    // 论文号:前缀命中,取前 4(二分定位,仅遍历命中区间)
+    const start = lowerBound(s.codes, lq);
+    let cc = 0;
+    for (let i = start; i < s.codes.length && cc < 4; i++) {
+      if (!s.codes[i].low.startsWith(lq)) break;
+      out.push({ type: "code", value: s.codes[i].display, label: s.codes[i].display, meta: "paper code" }); cc++;
+    }
+    return out.slice(0, 9);
+  }
+  // 高亮首个命中(先转义再拼 <mark>,避免注入)
+  function highlightMatch(text, q) {
+    const t = String(text), lq = q.toLowerCase(), lc = t.toLowerCase();
+    const i = lq ? lc.indexOf(lq) : -1;
+    if (i < 0) return esc(t);
+    return esc(t.slice(0, i)) + "<mark>" + esc(t.slice(i, i + q.length)) + "</mark>" + esc(t.slice(i + q.length));
+  }
+
+  const searchControllers = [];
+  function hideAllAssist() { for (const c of searchControllers) c.hide(); }
+
+  // 在给定 search-box 表单上挂一个历史/建议下拉;聚焦时先给历史,≥2 字符给建议。
+  function setupSearchAssist(input, form) {
+    if (!input || !form) return;
+    const drop = document.createElement("div");
+    drop.className = "search-drop";
+    drop.hidden = true;
+    const panelId = input.id + "-listbox";
+    drop.innerHTML = `<div class="search-drop-panel" role="listbox" id="${panelId}"></div>`;
+    form.appendChild(drop);
+    const panel = drop.firstElementChild;
+    input.setAttribute("aria-autocomplete", "list");
+    input.setAttribute("aria-controls", panelId);
+    input.setAttribute("aria-expanded", "false");
+
+    const ctrl = { items: [], active: -1, mode: null };
+    ctrl.hide = () => {
+      drop.hidden = true; ctrl.items = []; ctrl.active = -1; ctrl.mode = null;
+      input.setAttribute("aria-expanded", "false");
+      input.removeAttribute("aria-activedescendant");
+    };
+    searchControllers.push(ctrl);
+
+    function paint() {
+      if (!ctrl.items.length) { ctrl.hide(); return; }
+      const q = input.value.trim();
+      const head = ctrl.mode === "history"
+        ? `<div class="search-drop-head"><span>Recent searches</span><button type="button" class="search-drop-clear" data-clear-history>Clear</button></div>`
+        : `<div class="search-drop-head"><span>Suggestions</span></div>`;
+      panel.innerHTML = head + ctrl.items.map((it, i) => `
+        <div class="search-drop-item ${i === ctrl.active ? "active" : ""}" role="option" id="${panelId}-opt-${i}" aria-selected="${i === ctrl.active}" data-idx="${i}">
+          ${it.type ? `<span class="search-drop-kind">${esc(KIND_LABEL[it.type] || it.type)}</span>` : `<span class="search-drop-kind hist">↺</span>`}
+          <span class="search-drop-label">${it.type ? highlightMatch(it.label, q) : esc(it.label)}</span>
+          ${it.meta ? `<span class="search-drop-meta">${esc(it.meta)}</span>` : ""}
+        </div>`).join("");
+      drop.hidden = false;
+      input.setAttribute("aria-expanded", "true");
+      if (ctrl.active >= 0) input.setAttribute("aria-activedescendant", `${panelId}-opt-${ctrl.active}`);
+      else input.removeAttribute("aria-activedescendant");
+    }
+
+    function compute() {
+      const v = input.value, trim = v.trim();
+      const hist = readHistory();
+      if (trim.length >= SUG_MIN_CHARS) {
+        ctrl.items = getSuggestions(trim); ctrl.mode = "suggest";
+      } else {
+        const fl = trim ? hist.filter((h) => h.toLowerCase().includes(trim.toLowerCase())) : hist;
+        ctrl.items = fl.map((h) => ({ type: null, value: h, label: h, meta: "" }));
+        ctrl.mode = "history";
+      }
+      ctrl.active = -1;
+      paint();
+    }
+
+    function choose(i) {
+      const it = ctrl.items[i];
+      if (!it) return;
+      runSearchFromAssist(input, it.value);
+      ctrl.hide();
+    }
+    function move(delta) {
+      if (drop.hidden) { compute(); if (drop.hidden) return; }
+      const n = ctrl.items.length; if (!n) return;
+      ctrl.active = ctrl.active < 0
+        ? (delta > 0 ? 0 : n - 1)
+        : (ctrl.active + delta + n) % n;
+      paint();
+    }
+
+    let idt;
+    input.addEventListener("focus", compute);
+    input.addEventListener("input", () => {
+      clearTimeout(idt);
+      idt = setTimeout(compute, SUG_DEBOUNCE);
+    });
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        if (drop.hidden && !e.altKey && !e.ctrlKey && !e.metaKey) { compute(); if (drop.hidden) return; }
+        e.preventDefault(); move(e.key === "ArrowDown" ? 1 : -1);
+      } else if (e.key === "Escape") {
+        if (!drop.hidden) { e.preventDefault(); e.stopPropagation(); ctrl.hide(); }
+      } else if (e.key === "Enter") {
+        if (!drop.hidden && ctrl.active >= 0) { e.preventDefault(); choose(ctrl.active); }
+      } else if (e.key === "Tab") {
+        ctrl.hide();
+      }
+    });
+    panel.addEventListener("mousedown", (e) => e.preventDefault()); // 保留输入焦点
+    panel.addEventListener("click", (e) => {
+      if (e.target.closest("[data-clear-history]")) { writeHistory([]); compute(); return; }
+      const item = e.target.closest("[data-idx]");
+      if (item) choose(Number(item.dataset.idx));
+    });
+    document.addEventListener("mousedown", (e) => { if (!form.contains(e.target)) ctrl.hide(); });
+  }
+
+  // 建议/历史被选中 → 回填并执行搜索(首页则跳转 browse)
+  function runSearchFromAssist(input, value) {
+    input.value = value;
+    state.query = value;
+    syncSearchInputs(value);
+    state.page = 1;
+    recordHistory(value);
+    if (state.view === "browse") apply();
+    else location.hash = browseHash();
+    input.focus();
+  }
+
   function bindSearchInput(input, clearBtn) {
     let dt;
     input.addEventListener("input", () => {
@@ -676,7 +1449,7 @@
         state.query = input.value;
         syncSearchInputs(input.value);
         state.page = 1;
-        if (state.view === "browse") apply();
+        if (state.view === "browse") { apply(); recordHistory(input.value); }
       }, 220);
     });
     clearBtn.addEventListener("click", () => {
@@ -701,23 +1474,28 @@
 
     // home search: submit -> browse view
     bindSearchInput($("#search"), $("#search-clear"));
+    setupSearchAssist($("#search"), $("#search-form-home"));
     $("#search-form-home").addEventListener("submit", (e) => {
       e.preventDefault();
       state.query = $("#search").value;
       state.page = 1;
-      if (state.view === "browse") { apply(); return; }
       syncSearchInputs(state.query);
-      location.hash = "#/browse";
-      if ((location.hash || "#/") === "#/browse") route(); // hash unchanged case
+      recordHistory(state.query);
+      hideAllAssist();
+      if (state.view === "browse") apply();
+      else location.hash = browseHash();
     });
 
     // browse search: live + submit
     bindSearchInput($("#search-browse"), $("#search-clear-browse"));
+    setupSearchAssist($("#search-browse"), $("#search-form-browse"));
     $("#search-form-browse").addEventListener("submit", (e) => {
       e.preventDefault();
       state.query = $("#search-browse").value;
       syncSearchInputs(state.query);
       state.page = 1;
+      recordHistory(state.query);
+      hideAllAssist();
       apply();
     });
 
@@ -743,13 +1521,56 @@
       renderResources();
     });
 
-    $("#sort").addEventListener("change", (e) => { state.sort = e.target.value; state.page = 1; apply(); });
+    $("#sort").addEventListener("change", (e) => { state.sort = e.target.value; state.page = 1; urlPush = true; apply(); });
+
+    // S9: 每页条数(30/50/100) —— 仅存 localStorage,不写 URL;切换回到第 1 页
+    const pageSizeSel = $("#page-size");
+    if (pageSizeSel) {
+      state.perPage = readPageSize();
+      pageSizeSel.value = String(state.perPage);
+      pageSizeSel.addEventListener("change", (e) => {
+        const n = parseInt(e.target.value, 10);
+        state.perPage = PAGE_SIZE_OPTIONS.includes(n) ? n : PER_PAGE_DEFAULT;
+        try { localStorage.setItem(PAGE_SIZE_KEY, String(state.perPage)); } catch { /* storage blocked */ }
+        state.page = 1;
+        if (state.view === "browse") apply();
+      });
+    }
+
+    // S3/S5: event/lang 的 chip 交互已由 renderChips 绑定;PDF 开关单独处理。
+    const pdfBtn = $("#filter-pdf");
+    if (pdfBtn) {
+      pdfBtn.addEventListener("click", () => {
+        state.onlyPdf = !state.onlyPdf;
+        state.page = 1;
+        urlPush = true;
+        renderFilters(); apply();
+      });
+    }
+
+    // S4: 作者搜索框(只过滤 chip 列表,不改变结果集)
+    const authorSearch = $("#filter-author-search");
+    if (authorSearch) {
+      let adt;
+      authorSearch.addEventListener("input", () => {
+        clearTimeout(adt);
+        adt = setTimeout(() => {
+          state.authorQuery = authorSearch.value;
+          renderAuthorChips();
+        }, 150);
+      });
+    }
 
     $("#reset-filters").addEventListener("click", () => {
-      state.filters = { conf: new Set(), region: new Set(), year: new Set(), section: new Set() };
+      resetFilters();
       state.query = ""; syncSearchInputs("");
+      state.authorQuery = "";
+      const as = $("#filter-author-search"); if (as) as.value = "";
+      // 搜索时 apply() 会把排序自动切到 relevance;Clear all 要回到真正的空态
+      // (URL = 裸 #/browse),否则会残留 ?sort=relevance。
+      state.sort = "year-desc";
+      const sortSel = $("#sort"); if (sortSel) sortSel.value = state.sort;
       state.page = 1;
-      location.hash = "#/browse";
       renderTabs(); renderFilters(); apply();
     });
 
@@ -762,7 +1583,7 @@
       a.addEventListener("click", (e) => {
         e.preventDefault();
         const id = a.dataset.scroll;
-        if (state.view === "home") document.getElementById(id)?.scrollIntoView({ behavior: "smooth" });
+        if (state.view === "home") document.getElementById(id)?.scrollIntoView({ behavior: scrollBehavior() });
         else { pendingScroll = id; location.hash = "#/"; route(); }
       });
     });
@@ -775,6 +1596,47 @@
         e.preventDefault(); active.focus();
       }
       if (e.key === "Escape" && document.activeElement === active) active.blur();
+    });
+
+    // S6: 结果列表键盘导航 —— ↑/↓ 或 j/k 在 .paper-card 间移动焦点,Enter 打开当前卡片链接。
+    // 边界:仅在 browse 视图、且焦点在页面空白(body/null)或某张卡片上时才劫持;
+    // 输入框/下拉/任何其它可聚焦控件内一律放行原生行为(不吞 j/k/方向键)。
+    // 循环策略:不循环,首尾处钳制(clamp),避免跳回另一端造成困惑。
+    document.addEventListener("keydown", (e) => {
+      if (state.view !== "browse") return;
+      if (e.altKey || e.ctrlKey || e.metaKey) return;
+      const ae = document.activeElement;
+      const tag = ae && ae.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (ae && ae.isContentEditable)) return;
+      const box = document.getElementById("results-list");
+      if (!box) return;
+      const cards = [...box.querySelectorAll(".paper-card")];
+      if (!cards.length) return;
+
+      const onCard = ae && ae.classList && ae.classList.contains("paper-card");
+      const onBody = !ae || ae === document.body || ae === document.documentElement;
+      if (!onCard && !onBody) return; // 焦点在筛选 chip/按钮等控件上 → 放行
+
+      const key = e.key;
+      const isDown = key === "ArrowDown" || key === "j" || key === "J";
+      const isUp = key === "ArrowUp" || key === "k" || key === "K";
+
+      if (isDown || isUp) {
+        e.preventDefault();
+        let idx = onCard ? cards.indexOf(ae) : -1;
+        if (idx < 0) idx = isDown ? 0 : cards.length - 1;
+        else idx = Math.max(0, Math.min(cards.length - 1, idx + (isDown ? 1 : -1)));
+        const target = cards[idx];
+        target.focus({ preventScroll: true });
+        target.scrollIntoView({ block: "nearest", behavior: scrollBehavior() });
+        return;
+      }
+      // Enter: 卡片是原生 <a href>,浏览器默认已在新标签打开;此处仅确保消费,
+      // 避免与 body 上的其它 Enter 处理重复触发。
+      if (key === "Enter" && onCard) {
+        e.preventDefault();
+        ae.click();
+      }
     });
 
     const filterToggle = $("#filter-toggle");
@@ -790,10 +1652,32 @@
       window.addEventListener("scroll", () => {
         scrollTop.classList.toggle("visible", window.scrollY > 600);
       }, { passive: true });
-      scrollTop.addEventListener("click", () => window.scrollTo({ top: 0, behavior: "smooth" }));
+      scrollTop.addEventListener("click", () => window.scrollTo({ top: 0, behavior: scrollBehavior() }));
     }
 
-    window.addEventListener("hashchange", route);
+    window.addEventListener("hashchange", onLocationChange);
+    // pushState 产生的历史条目在后退时只触发 popstate、不触发 hashchange;
+    // 两者都接到同一个去重入口,保证浏览器前进/后退能回放筛选状态。
+    window.addEventListener("popstate", onLocationChange);
+
+    // 键盘激活:渲染函数产出的非原生按钮元素(conf-card / chip / filter-tag)
+    // 统一带 data-key-act,由这一个委托监听器处理 Enter / Space。
+    // 原生 <button>/<a> 不带该属性,因此不会与浏览器默认行为重复触发。
+    document.addEventListener("keydown", (e) => {
+      if (e.key !== "Enter" && e.key !== " ") return;
+      const el = e.target.closest?.("[data-key-act]");
+      if (!el) return;
+      e.preventDefault();
+      el.click();
+    });
+
+    // 空状态按钮:统一委托分发,新增空状态只需在 EMPTY_STATES 里登记动作 id
+    document.addEventListener("click", (e) => {
+      const btn = e.target.closest?.("[data-empty-act]");
+      if (!btn) return;
+      e.preventDefault();
+      runEmptyAction(btn.dataset.emptyAct);
+    });
   }
 
   initTheme();

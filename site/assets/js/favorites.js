@@ -168,6 +168,36 @@
   // ---- favorites view ----
   const isFavRoute = () => /^#\/favorites/.test(location.hash || "#/");
 
+  // 空状态:结构与 app.js 的 .empty-state 完全一致(同一套 CSS),
+  // 动作 id 由本模块自己分发,避免与 app.js 的委托监听器互相干扰。
+  const FAV_EMPTY = {
+    "empty": {
+      icon: "☆",
+      title: "No favorites yet",
+      desc: "Browse papers and click the star on a card to save it here. Everything stays in this browser.",
+      actions: [{ id: "browse", label: "Browse papers" }],
+    },
+    "nomatch": {
+      icon: "∅",
+      title: "No favorites match",
+      desc: "No saved paper matches the current category and keywords.",
+      actions: [], // 由调用方按当前激活的分类 / 关键词动态填充
+    },
+  };
+
+  const favEmptyHtml = (kind, actions) => {
+    const def = FAV_EMPTY[kind];
+    const acts = actions || def.actions;
+    return `<div class="empty-state" data-empty="${kind}">
+      <div class="empty-icon">${def.icon}</div>
+      <div class="empty-title">${esc(def.title)}</div>
+      <div class="empty-desc">${esc(def.desc)}</div>
+      ${acts.length ? `<div class="empty-actions">${
+        acts.map((a) => `<button type="button" class="empty-btn" data-fav-empty-act="${esc(a.id)}">${esc(a.label)}</button>`).join("")
+      }</div>` : ""}
+    </div>`;
+  };
+
   function favCardHtml(it) {
     const href = safeUrl(it.pdf_url || it.source_url);
     const authors = (it.authors || []).join("; ");
@@ -212,9 +242,9 @@
     const chipBox = $("#fav-cat-chips");
     if (chipBox) {
       chipBox.innerHTML =
-        `<span class="chip ${favCat === "" ? "active" : ""}" data-cat="">All<span class="chip-count">${store.items.length}</span></span>` +
+        `<span class="chip ${favCat === "" ? "active" : ""}" data-cat="" role="button" tabindex="0" data-key-act aria-pressed="${favCat === ""}">All<span class="chip-count">${store.items.length}</span></span>` +
         allCategories().map((c) =>
-          `<span class="chip ${favCat === c ? "active" : ""}" data-cat="${esc(c)}">${esc(c)}<span class="chip-count">${counts[c] || 0}</span></span>`
+          `<span class="chip ${favCat === c ? "active" : ""}" data-cat="${esc(c)}" role="button" tabindex="0" data-key-act aria-pressed="${favCat === c}">${esc(c)}<span class="chip-count">${counts[c] || 0}</span></span>`
         ).join("");
       chipBox.querySelectorAll(".chip").forEach((ch) => {
         ch.addEventListener("click", () => {
@@ -227,7 +257,7 @@
     renderCatManage();
 
     if (!store.items.length) {
-      main.innerHTML = `<div class="empty-state"><div class="empty-icon">☆</div>No favorites yet.<br>Browse papers and click the <b>star</b> on a card to save it here.<br>Everything stays in your own browser.</div>`;
+      main.innerHTML = favEmptyHtml("empty");
       return;
     }
 
@@ -242,7 +272,10 @@
       });
     }
     if (!items.length) {
-      main.innerHTML = `<div class="empty-state"><div class="empty-icon">∅</div>No favorites match. Clear the filter or keywords.</div>`;
+      const actions = [];
+      if (favCat) actions.push({ id: "clear-filter", label: "Show all categories" });
+      if (q) actions.push({ id: "clear-query", label: "Clear keywords" });
+      main.innerHTML = favEmptyHtml("nomatch", actions);
       return;
     }
 
@@ -281,6 +314,22 @@
     if (!main) return;
 
     main.addEventListener("click", (e) => {
+      // 空状态动作(先于卡片逻辑判断:空状态里没有 [data-fid])
+      const emptyBtn = e.target.closest("[data-fav-empty-act]");
+      if (emptyBtn) {
+        const id = emptyBtn.dataset.favEmptyAct;
+        if (id === "browse") { location.hash = "#/browse"; return; }
+        if (id === "clear-filter") { favCat = ""; renderFavorites(); return; }
+        if (id === "clear-query") {
+          favQuery = "";
+          const input = $("#search-favorites"), clear = $("#search-clear-favorites");
+          if (input) input.value = "";
+          if (clear) clear.hidden = true;
+          renderFavorites();
+        }
+        return;
+      }
+
       const star = e.target.closest(".fav-star");
       const actEl = e.target.closest("[data-act]");
       const card = e.target.closest("[data-fid]");

@@ -168,6 +168,27 @@ def main():
         encoding="utf-8",
     )
 
+    # 获奖数据独立成文件: {paper_id: award_label}。不与 papers.json 混字段,
+    # 避免破坏其键序不变量(D1 迁移校验)。
+    awards_path = out_dir / "awards.json"
+    awards: dict[str, str] = {}
+    if awards_path.exists():
+        try:
+            awards = json.loads(awards_path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            awards = {}
+    for p in all_new:
+        if getattr(p, "award", ""):
+            awards[p.id] = p.award
+    merged_ids = {p["id"] for p in merged}
+    awards = {pid: label for pid, label in awards.items() if pid in merged_ids}
+    awards_bytes = json.dumps(
+        awards, ensure_ascii=False, separators=(",", ":"), sort_keys=True
+    ).encode("utf-8")
+    if not awards_path.exists() or awards_path.read_bytes() != awards_bytes:
+        awards_path.write_bytes(awards_bytes)
+    log.info("获奖记录 %d 条 -> %s", len(awards), awards_path)
+
     log.info("=" * 50)
     log.info("总计 %d 篇 -> %s", len(merged), papers_path)
     log.info("会议统计 -> %s", conf_path)

@@ -102,6 +102,9 @@ class PharmaSUGSpider(BaseSpider):
                 continue
             seen.add(pdf_url)
             title = a.get_text(strip=True) or paper_code
+            # 获奖标记与论文同处一个 <p> 块: <span style="color: red;"><b>*** BEST PAPER ***</b></span>
+            block = a.find_parent("p")
+            award = "Best Paper" if block and "BEST PAPER" in block.get_text().upper() else ""
             papers.append(
                 self.make_paper(
                     title=title,
@@ -111,6 +114,7 @@ class PharmaSUGSpider(BaseSpider):
                     paper_code=paper_code,
                     pdf_url=pdf_url,
                     source_url=year_url,
+                    award=award,
                 )
             )
         return papers

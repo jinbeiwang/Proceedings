@@ -29,9 +29,15 @@ class Paper:
     lang: str = "en"                   # en / zh / ja
     region: str = ""                   # US / EU / CN / JP / APAC / Global
     added_at: str = ""                 # ISO8601 抓取时间
+    event: str = ""                    # 事件类型(仅 PHUSE): Connect / SDE / Data Transparency / CSS
+    # event 必须声明在最后的有效字段: to_dict() 按字段声明顺序输出,
+    # 追加在末位才能与 add_event_field.py 的迁移结果键顺序一致。
+    award: str = ""                    # 获奖标签;不写入 papers.json,单独汇总到 awards.json
 
     def to_dict(self) -> dict:
-        return asdict(self)
+        d = asdict(self)
+        d.pop("award", None)           # awards 独立文件承载,避免破坏 papers.json 键序不变量
+        return d
 
     @staticmethod
     def make_id(conference: str, paper_code: str) -> str:

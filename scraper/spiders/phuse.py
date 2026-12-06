@@ -21,7 +21,7 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 from base import BaseSpider, log
 from models import Paper
@@ -64,6 +64,51 @@ CONF_FILTERS = {
 S3_BASE = "https://phuse.s3.eu-central-1.amazonaws.com"
 API_BASE = "https://cms.phuse.global/api/archives"
 PAGE_SIZE = 100  # Strapi API 上限
+
+# 奖项短语(标准写法,优先匹配长标签)。PHUSE 把奖项混在 keywords 里:
+#   "AD06; Application Development & Software Demonstrations; Best in Stream"
+# 也存在大小写变体("Best In Stream")和前缀变体
+# ("Coding Tips & Tricks (CT) Best in Stream"),均归一为标准标签。
+AWARD_LABELS = (
+    "Best Connect Newcomer",
+    "Best in Connect",
+    "Best in Stream",
+    "Best Newcomer",
+)
+
+
+def award_from_keywords(keywords: list[str]) -> str:
+    """从 keywords 中提取奖项标签;无奖项返回空字符串。
+
+    与 scraper/add_award_field.py 同源(该脚本直接复用本函数),
+    保证 spider 增量抓取与历史数据迁移产出同一标签。
+    """
+    for kw in keywords:
+        text = (kw or "").lower()
+        for label in AWARD_LABELS:
+            if label.lower() in text:
+                return label
+    return ""
+
+# S3 归档路径: {S3_BASE}/Archive/{year}/{event}/...
+# event 段之后可能跟 region/city(Connect / SDE / Data Transparency),
+# 也可能直接跟文件名(CSS),所以只锚定到 event 段本身。
+# 空格在 URL 里编码为 %20,用 unquote(不是 unquote_plus)还原。
+ARCHIVE_RE = re.compile(
+    r"^https://phuse\.s3\.eu-central-1\.amazonaws\.com/Archive/[^/]+/([^/]+)(?:/|$)"
+)
+
+
+def parse_event_from_pdf_url(pdf_url: str) -> str:
+    """从 S3 归档 URL 反解事件类型;无法解析时返回空字符串。
+
+    与 scraper/add_event_field.py 的迁移规则保持一致: spider 写出的 event
+    必须等于从其 pdf_url 能反解出的值,否则下次抓取会与迁移结果分叉。
+    """
+    m = ARCHIVE_RE.match(pdf_url or "")
+    if not m:
+        return ""
+    return unquote(m.group(1))
 
 
 class PHUSESpider(BaseSpider):
@@ -185,6 +230,11 @@ class PHUSESpider(BaseSpider):
         if not pdf_url:
             return None
 
+        # event 从最终 URL 反解(而非直接取 attrs["event"]),保证与迁移脚本同源
+        event = parse_event_from_pdf_url(pdf_url)
+        if not event:
+            log.warning("[%s] 无法从 URL 解析 event: %s", self.conference, pdf_url)
+
         # 作者
         author = (attrs.get("author") or "").strip()
         co_author = (attrs.get("co_author") or "").strip()
@@ -193,6 +243,8 @@ class PHUSESpider(BaseSpider):
         # 论文编号兜底
         if not paper_code:
             paper_code = f"PHUSE-{year}-{section_code or 'XX'}-{item.get('id', '???')}"
+
+        keywords = [k.strip() for k in keywords_raw.split(";") if k.strip()]
 
         return self.make_paper(
             title=title,
@@ -203,7 +255,9 @@ class PHUSESpider(BaseSpider):
             paper_code=paper_code,
             pdf_url=pdf_url,
             source_url=f"https://phuse.global/Communications/PHUSE_Archive",
-            keywords=[k.strip() for k in keywords_raw.split(";") if k.strip()],
+            keywords=keywords,
+            event=event,
+            award=award_from_keywords(keywords),
         )
 
     def _construct_pdf_url(self, filename_raw: str, attrs: dict) -> str:

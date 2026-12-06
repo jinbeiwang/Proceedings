@@ -1,5 +1,15 @@
 [
   {
+    "date": "2026-12-05",
+    "title": "Best paper awards: card badges & Award filter",
+    "tag": "feature",
+    "notes": [
+      "Awarded papers now show a gold badge naming their award on the Browse cards.",
+      "New Award filter in the Browse sidebar — filter by Best Paper, Best in Stream, Best in Connect or Best Connect Newcomer; combinable with every other dimension and preserved in the shareable URL.",
+      "116 award records in total: PharmaSUG US 2022–2026 (63 Best Paper) and PHUSE EU / US / APAC (53 stream, connect and newcomer awards)."
+    ]
+  },
+  {
     "date": "2026-08-27",
     "title": "Five new conferences: PSI, CDISC Interchange, PharmaRUG China, useR!, R/Medicine",
     "tag": "data",

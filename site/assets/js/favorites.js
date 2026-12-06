@@ -75,17 +75,18 @@
   const findItem = (id) => store.items.find((it) => it.id === id);
   const catOf = (it) => (it.category && String(it.category).trim()) ? String(it.category).trim() : DEFAULT_CAT;
 
-  // ---- one-time PHUSE id migration (old {conf}-{CODE} -> year/event-scoped) ----
-  // 新格式:PHUSE-{AREA}-{YEAR}-{EVENT}-{CODE};其余 PHUSE id 视为旧格式
-  // (含兜底编号 PHUSE-CSS-PHUSE-2012-XX-11568,不以区域-年份开头)。
-  const NEW_PHUSE_ID = /^PHUSE-(EU|US|APAC|CSS)-\d{4}-/i;
-  const isLegacyPhuseId = (id) => /^PHUSE-/i.test(id || "") && !NEW_PHUSE_ID.test(id || "");
+  // ---- one-time PHUSE id migration ----
+  // 论文 id 经历过两代 PHUSE 变更(旧的 {conf}-{CODE};上一版含年份但 CSS 记录重复归入
+  // 区域会议的 id)。两代里已不存在的 id 都由 data/id_migration.json 映射到当前 id。
+  // 用标记位保证每个浏览器最多下载一次映射表(约 250KB),而不是每次开站都拉。
+  const ID_MIGRATION_KEY = "clinproc-idmig-v2";
+  const hasAnyPhuseId = () => store.items.some((it) => /^PHUSE-/i.test(it.id || ""));
 
   function migrateStoreIds(map) {
     let changed = false;
     const byId = new Map();
     for (const it of store.items) {
-      if (/^PHUSE-/i.test(it.id) && typeof map[it.id] === "string") {
+      if (/^PHUSE-/i.test(it.id) && typeof map[it.id] === "string" && map[it.id] !== it.id) {
         it.id = map[it.id];
         changed = true;
       }
@@ -118,29 +119,49 @@
     }
   }
 
-  async function migrateIds() {
-    // 没有旧格式 PHUSE id 时不下载映射表(217KB)
-    if (!store.items.some((it) => isLegacyPhuseId(it.id))) return;
+  let migrationPromise = null;
+
+  function loadMigrationMap() {
+    if (!migrationPromise) {
+      migrationPromise = fetch("data/id_migration.json")
+        .then((res) => {
+          if (!res.ok) throw new Error("HTTP " + res.status);
+          return res.json();
+        })
+        .then((data) => {
+          if (!data || typeof data.map !== "object" || data.map === null) {
+            throw new Error("migration map missing");
+          }
+          return data.map;
+        })
+        .catch((e) => { migrationPromise = null; throw e; });
+    }
+    return migrationPromise;
+  }
+
+  // force=true 用于「导入备份」后:备份可能来自旧版站点,带着已不存在的 id。
+  async function migrateIds(force) {
+    if (!hasAnyPhuseId()) return;
+    try {
+      if (!force && localStorage.getItem(ID_MIGRATION_KEY) === "done") return;
+    } catch { /* storage blocked: run anyway */ }
 
     let map;
     try {
-      const res = await fetch("data/id_migration.json");
-      if (!res.ok) throw new Error("HTTP " + res.status);
-      const data = await res.json();
-      if (!data || typeof data.map !== "object" || data.map === null) {
-        throw new Error("migration map missing");
-      }
-      map = data.map;
+      map = await loadMigrationMap();
     } catch (e) {
       console.warn("[favorites] id migration skipped (old ids kept):", e);
       return;
     }
     try {
-      if (!migrateStoreIds(map)) return;
-      persist();
-      updateNavCount();
-      refreshStarStates();
-      if (isFavRoute()) renderFavorites();
+      const changed = migrateStoreIds(map);
+      if (changed) {
+        persist();
+        updateNavCount();
+        refreshStarStates();
+        if (isFavRoute()) renderFavorites();
+      }
+      try { localStorage.setItem(ID_MIGRATION_KEY, "done"); } catch { /* ignore */ }
     } catch (e) {
       console.warn("[favorites] id migration failed:", e);
     }
@@ -539,7 +560,9 @@
       if (!n) throw new Error("no valid items found");
       store.items = [...byId.values()];
       for (const c of data.categories || []) ensureCategory(c);
-      persist(); renderFavorites(); updateNavCount();
+      persist(); updateNavCount();
+      // 备份可能来自旧版站点;异步迁移后重绘(迁移内部会 refreshStarStates/persist)
+      migrateIds(true).finally(() => { if (isFavRoute()) renderFavorites(); });
       toast(`Imported ${n} favorites (merged by paper id)`);
     }).catch((e) => toast("Import failed: " + e.message));
   }

@@ -98,9 +98,15 @@
     clearTimeout(toast._t);
     toast._t = setTimeout(() => (t.hidden = true), 2600);
   };
+  // PHUSE 的 SDE(单日区域活动)与 Data Transparency 在 CMS 里没有 stream/分类数据
+  // (educational_category 为空),卡片上会缺“Topic / Section”。用 event 名称兜底,
+  // 保证同类卡片都有分类徽章且不臆造不存在的 stream 名。
+  const SECTION_FALLBACK = { SDE: "Single Day Event (SDE)", "Data Transparency": "Data Transparency (DT)" };
+  const sectionLabel = (p) => p.section_name || SECTION_FALLBACK[p.event] || "";
+
   const haystack = (p) => p._hay || (p._hay = [
-    p.title, (p.authors || []).join(" "), p.section_name, p.conference_name,
-    p.paper_code, p.abstract,
+    p.title, (p.authors || []).join(" "), p.section_name, SECTION_FALLBACK[p.event] || "",
+    p.conference_name, p.paper_code, p.abstract,
   ].join(" ").toLowerCase());
   // 字典序比较(比 localeCompare 快数十倍, 用于大列表排序;
   // 中文标题按码点序, 对本站点英文为主的 title 排序足够)
@@ -271,7 +277,8 @@
         if (!p._authorsSet) p._authorsSet = new Set(p.authors || []);
         if (p.region) domains.region.add(p.region);
         if (p.year) domains.year.add(String(p.year));
-        if (p.section_name) domains.section.add(p.section_name);
+        const secLabel = sectionLabel(p);
+        if (secLabel) domains.section.add(secLabel);
         if (p.event) domains.event.add(p.event);
         if (p.lang) domains.lang.add(p.lang);
         const label = awardMap[p.id];
@@ -326,7 +333,7 @@
           id: p.id,
           title: p.title || "",
           authors: (p.authors || []).join("; "),
-          section_name: p.section_name || "",
+          section_name: sectionLabel(p),
           conference_name: p.conference_name || "",
           paper_code: (p.paper_code || "").replace(/[^\w]/g, " "),
           abstract: p.abstract || "",
@@ -367,28 +374,47 @@
       if (code && codeToks.some((t) => code.includes(t))) codeHits.add(p.id);
     }
 
+    // 停用词(与 lunr 索引管线同一份词表):"for/the/of" 这类词在索引里被丢弃,
+    // 用它们拼 all-terms 查询会整体无命中;带 "*" 通配又会命中成千上万条,
+    // 把真正含完整标题的论文挤出首屏。因此查询拆两级:
+    //   实义词 -> 全词命中;只剩停用词时 -> 原词全词命中;再不行 -> 任一词通配。
+    const isStop = (t) => {
+      if (typeof lunr === "undefined" || typeof lunr.stopWordFilter !== "function") return false;
+      try { return !lunr.stopWordFilter(t); } catch { return false; }
+    };
+
     let scores = null, mode = "all-terms";
     if (state.idx) {
       // split "AP-011:" into [ap, 011] so code fragments reach the index
       const terms = [];
       for (const t of raw) for (const w of t.replace(/[^\w]/g, " ").split(/\s+/)) if (w.length >= 2) terms.push(w);
-      if (terms.length) {
+      const content = terms.filter((t) => !isStop(t));
+      const search = (clauses) => {
         try {
-          const r = state.idx.search(terms.map((t) => `+${t}*`).join(" ")); // every term must match
-          if (r.length) scores = new Map(r.map((x) => [x.ref, x.score]));
-        } catch { /* fall through */ }
-        if (!scores) {
-          try {
-            const r = state.idx.search(terms.map((t) => `${t}*`).join(" ")); // any term
-            if (r.length) { scores = new Map(r.map((x) => [x.ref, x.score])); mode = "any-term"; }
-          } catch { /* fall through */ }
-        }
+          const r = state.idx.search(clauses);
+          return r.length ? new Map(r.map((x) => [x.ref, x.score])) : null;
+        } catch { return null; }
+      };
+      // 1) 实义词全部命中(词干化,不加通配)
+      if (content.length) { scores = search(content.map((t) => `+${t}`).join(" ")); }
+      // 2) 全部原词命中(查询里只剩停用词时才与 1 不同)
+      if (!scores && terms.length && content.length !== terms.length) {
+        scores = search(terms.map((t) => `+${t}`).join(" "));
+      }
+      // 3) 放宽为任一词前缀命中,保证总有结果
+      if (!scores && terms.length) {
+        scores = search(terms.map((t) => `${t}*`).join(" "));
+        if (scores) mode = "any-term";
       }
     }
 
     let list;
     if (scores) {
-      for (const p of base) if (codeHits.has(p.id) && !scores.has(p.id)) scores.set(p.id, 0.5);
+      for (const p of base) {
+        if (codeHits.has(p.id) && !scores.has(p.id)) scores.set(p.id, 0.5);
+        // 完整短语命中即便没进索引结果也保留:scoreOf 会再给它 +100,置顶
+        if (phraseHits.has(p.id) && !scores.has(p.id)) scores.set(p.id, 0.5);
+      }
       list = base.filter((p) => scores.has(p.id));
     } else {
       mode = "keywords";
@@ -591,7 +617,7 @@
     if (excludeDim !== "conf" && state.filters.conf.size && !state.filters.conf.has(p.conference)) return false;
     if (excludeDim !== "region" && state.filters.region.size && !state.filters.region.has(p.region)) return false;
     if (excludeDim !== "year" && state.filters.year.size && !state.filters.year.has(String(p.year))) return false;
-    if (excludeDim !== "section" && state.filters.section.size && !state.filters.section.has(p.section_name)) return false;
+    if (excludeDim !== "section" && state.filters.section.size && !state.filters.section.has(sectionLabel(p))) return false;
     if (excludeDim !== "event" && state.filters.event.size && !state.filters.event.has(p.event)) return false;
     if (excludeDim !== "award" && state.filters.award.size && !state.filters.award.has(p._award || "")) return false;
     if (excludeDim !== "lang" && state.filters.lang.size && !state.filters.lang.has(p.lang)) return false;
@@ -652,7 +678,7 @@
 
     const secBase = getFilteredPapers("section");
     const secMap = {};
-    for (const p of secBase) if (p.section_name) secMap[p.section_name] = (secMap[p.section_name] || 0) + 1;
+    for (const p of secBase) { const s = sectionLabel(p); if (s) secMap[s] = (secMap[s] || 0) + 1; }
     renderChips("#filter-section", Object.entries(secMap).map(([k, v]) => ({
       key: k, label: k, count: v,
     })).sort((a, b) => b.count - a.count), state.filters.section);
@@ -958,7 +984,7 @@
       const favData = esc(JSON.stringify({
         id: p.id, title: p.title || "", authors: p.authors || [],
         conference: p.conference || "", conference_name: p.conference_name || "",
-        section_name: p.section_name || "", region: p.region || "",
+        section_name: sectionLabel(p), region: p.region || "",
         year: p.year || null, paper_code: p.paper_code || "",
         pdf_url: p.pdf_url || "", source_url: p.source_url || "",
       }));
@@ -969,7 +995,7 @@
         ${tldr ? `<div class="paper-tldr"><b>TLDR</b>${esc(tldr.slice(0, 220))}${tldr.length > 220 ? "…" : ""}</div>` : ""}
         <div class="paper-meta">
           <span class="badge badge-conf">${esc(p.conference_name)}</span>
-          ${p.section_name ? `<span class="badge badge-section">${esc(p.section_name)}</span>` : ""}
+          ${sectionLabel(p) ? `<span class="badge badge-section">${esc(sectionLabel(p))}</span>` : ""}
           ${p.year ? `<span class="badge badge-year">${p.year}</span>` : ""}
           ${p._award ? `<span class="badge badge-award">${esc(p._award)}</span>` : ""}
           <span class="paper-code">${esc(p.paper_code)}</span>

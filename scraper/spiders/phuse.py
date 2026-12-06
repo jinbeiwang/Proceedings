@@ -18,8 +18,10 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
+from collections import defaultdict
 from pathlib import Path
 from urllib.parse import quote, unquote
 
@@ -90,6 +92,57 @@ def award_from_keywords(keywords: list[str]) -> str:
                 return label
     return ""
 
+
+def _slug(text: str) -> str:
+    """只保留字母数字并转大写(用于 id 片段)。"""
+    return re.sub(r"[^A-Za-z0-9]", "", text or "").upper()
+
+
+def normalize_title(title: str) -> str:
+    """消歧/去重用的标题归一化:去首尾空白、连续空白压成一个、转小写。"""
+    return re.sub(r"\s+", " ", (title or "").strip()).lower()
+
+
+def base_phuse_id(conference: str, year, event: str, paper_code: str, strapi_id) -> str:
+    """PHUSE 论文基础 id: PHUSE-{区域}-{年份}-{事件}-{编号}。
+
+    PHUSE 编号(AD01、PP01…)逐年复用,旧规则 {conference}-{paper_code} 会让
+    旧年份整篇被新记录覆盖,因此把区域/年份/事件纳入键。兜底编号
+    (PHUSE-{year}-XX-{strapi_id})改用 strapi id,保持稳定。
+    """
+    area = conference[len("phuse-"):].upper() if conference.startswith("phuse-") else conference.upper()
+    code = paper_code or ""
+    code_slug = f"X{strapi_id}" if code.upper().startswith("PHUSE-") else _slug(code)
+    return f"PHUSE-{area}-{year}-{_slug(event)}-{code_slug}"
+
+
+def assign_phuse_ids(entries: list[tuple[Paper, object]]) -> list[Paper]:
+    """按统一规则分配 id,并做同标题去重与残余冲突消歧。
+
+    entries: [(Paper(已填 year/event/paper_code), strapi_id)]。
+    · 同 id 且归一化标题相同 -> 保留 1 条:
+      优先 award 非空 > keywords 更长 > strapi id 更小(确定性)。
+    · 同 id 但标题不同(源数据笔误) -> 每条 id 追加 "-" + md5(归一化标题) 前 6 位大写。
+    """
+    groups: dict[str, list[tuple[Paper, object]]] = defaultdict(list)
+    for paper, sid in entries:
+        key = base_phuse_id(paper.conference, paper.year, paper.event, paper.paper_code, sid)
+        groups[key].append((paper, sid))
+
+    kept: list[Paper] = []
+    for base, items in groups.items():
+        by_title: dict[str, list[tuple[Paper, object]]] = defaultdict(list)
+        for it in items:
+            by_title[normalize_title(it[0].title)].append(it)
+        collides = len(by_title) > 1
+        for title, lst in by_title.items():
+            lst.sort(key=lambda x: (0 if x[0].award else 1, -len(x[0].keywords), x[1]))
+            paper = lst[0][0]
+            suffix = "-" + hashlib.md5(title.encode("utf-8")).hexdigest()[:6].upper() if collides else ""
+            paper.id = base + suffix
+            kept.append(paper)
+    return kept
+
 # S3 归档路径: {S3_BASE}/Archive/{year}/{event}/...
 # event 段之后可能跟 region/city(Connect / SDE / Data Transparency),
 # 也可能直接跟文件名(CSS),所以只锚定到 event 段本身。
@@ -134,15 +187,14 @@ class PHUSESpider(BaseSpider):
 
         log.info("[%s] 过滤后 %d / %d 篇", self.conference, len(filtered), len(all_items))
 
-        # 转换为 Paper 对象
-        papers: list[Paper] = []
-        seen_ids: set[str] = set()
-
+        # 转换为 Paper 对象;id 需含区域/年份/事件,否则跨年编号复用会被去重/覆盖。
+        entries: list[tuple[Paper, object]] = []
         for item in filtered:
             paper = self._make_paper_from_item(item)
-            if paper and paper.id not in seen_ids:
-                seen_ids.add(paper.id)
-                papers.append(paper)
+            if paper:
+                entries.append((paper, item.get("id")))
+
+        papers = assign_phuse_ids(entries)
 
         log.info("[%s] 共 %d 篇", self.conference, len(papers))
         return papers

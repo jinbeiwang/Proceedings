@@ -75,6 +75,77 @@
   const findItem = (id) => store.items.find((it) => it.id === id);
   const catOf = (it) => (it.category && String(it.category).trim()) ? String(it.category).trim() : DEFAULT_CAT;
 
+  // ---- one-time PHUSE id migration (old {conf}-{CODE} -> year/event-scoped) ----
+  // 新格式:PHUSE-{AREA}-{YEAR}-{EVENT}-{CODE};其余 PHUSE id 视为旧格式
+  // (含兜底编号 PHUSE-CSS-PHUSE-2012-XX-11568,不以区域-年份开头)。
+  const NEW_PHUSE_ID = /^PHUSE-(EU|US|APAC|CSS)-\d{4}-/i;
+  const isLegacyPhuseId = (id) => /^PHUSE-/i.test(id || "") && !NEW_PHUSE_ID.test(id || "");
+
+  function migrateStoreIds(map) {
+    let changed = false;
+    const byId = new Map();
+    for (const it of store.items) {
+      if (/^PHUSE-/i.test(it.id) && typeof map[it.id] === "string") {
+        it.id = map[it.id];
+        changed = true;
+      }
+      const prev = byId.get(it.id);
+      if (!prev) { byId.set(it.id, it); continue; }
+      // 迁移后撞 id:保留 savedAt 较新的一条
+      byId.set(it.id, (it.savedAt || "") > (prev.savedAt || "") ? it : prev);
+      changed = true;
+    }
+    if (changed) store.items = [...byId.values()];
+    return changed;
+  }
+
+  // 迁移后回刷已渲染卡片的星标状态(只改已有 .fav-btn,不重复 append)
+  function refreshStarStates() {
+    try {
+      document.querySelectorAll(".paper-card[data-fav]").forEach((card) => {
+        const btn = card.querySelector(":scope > .fav-btn");
+        if (!btn) return;
+        let data;
+        try { data = JSON.parse(card.dataset.fav || ""); } catch { return; }
+        if (!data || !data.id) return;
+        const on = !!findItem(data.id);
+        btn.classList.toggle("active", on);
+        btn.setAttribute("aria-label", on ? "Remove from favorites" : "Save to favorites");
+        btn.title = on ? "Remove from favorites" : "Save to favorites";
+      });
+    } catch (e) {
+      console.warn("[favorites] star refresh failed:", e);
+    }
+  }
+
+  async function migrateIds() {
+    // 没有旧格式 PHUSE id 时不下载映射表(217KB)
+    if (!store.items.some((it) => isLegacyPhuseId(it.id))) return;
+
+    let map;
+    try {
+      const res = await fetch("data/id_migration.json");
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      const data = await res.json();
+      if (!data || typeof data.map !== "object" || data.map === null) {
+        throw new Error("migration map missing");
+      }
+      map = data.map;
+    } catch (e) {
+      console.warn("[favorites] id migration skipped (old ids kept):", e);
+      return;
+    }
+    try {
+      if (!migrateStoreIds(map)) return;
+      persist();
+      updateNavCount();
+      refreshStarStates();
+      if (isFavRoute()) renderFavorites();
+    } catch (e) {
+      console.warn("[favorites] id migration failed:", e);
+    }
+  }
+
   function allCategories() {
     const set = new Set(store.categories);
     for (const it of store.items) set.add(catOf(it));
@@ -106,11 +177,12 @@
     if (!data || !data.id) return;
 
     const btn = document.createElement("span");
-    btn.className = "fav-btn" + (findItem(data.id) ? " active" : "");
+    const on = !!findItem(data.id);
+    btn.className = "fav-btn" + (on ? " active" : "");
     btn.setAttribute("role", "button");
     btn.setAttribute("tabindex", "0");
-    btn.setAttribute("aria-label", "Save to favorites");
-    btn.title = "Save to favorites";
+    btn.setAttribute("aria-label", on ? "Remove from favorites" : "Save to favorites");
+    btn.title = on ? "Remove from favorites" : "Save to favorites";
     btn.innerHTML = STAR_SVG;
     const onClick = (e) => {
       e.preventDefault(); e.stopPropagation();
@@ -490,6 +562,8 @@
   function init() {
     loadStore();
     updateNavCount();
+    // 旧 PHUSE id 一次性迁移:异步进行,失败只 warn,不影响其余功能
+    migrateIds();
     watchResults();
     bindFavSearch();
     bindFavMain();

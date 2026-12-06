@@ -37,7 +37,7 @@ if str(HERE) not in sys.path:
 
 from models import CONFERENCES  # noqa: E402
 from spiders.phuse import (  # noqa: E402
-    CONF_FILTERS, PHUSESpider, assign_phuse_ids,
+    CONF_FILTERS, PHUSESpider, assign_phuse_ids, matches_conf_filter,
 )
 
 DEFAULT_CACHE = HERE / ".cache" / "phuse_shared_api.json"
@@ -60,13 +60,16 @@ def normalize_created_at(raw: str) -> str:
 
 
 def derive_cache_rows(cache: list[dict]) -> list[tuple[str, dict]]:
-    """按四个 PHUSE 会议代码过滤缓存,返回 [(conference, item)]。"""
+    """按四个 PHUSE 会议代码过滤缓存,返回 [(conference, item)]。
+
+    过滤规则与 spider 同源(phuse.py:matches_conf_filter):CSS 记录不再
+    重复归入 phuse-eu/us/apac。
+    """
     rows: list[tuple[str, dict]] = []
     for conf, flt in CONF_FILTERS.items():
-        field, value = flt["field"], flt["value"]
         for item in cache:
             attrs = item.get("attributes", {}) or {}
-            if (attrs.get(field, "") or "").upper() == value.upper():
+            if matches_conf_filter(attrs, flt):
                 rows.append((conf, item))
     return rows
 

@@ -56,12 +56,27 @@ STREAM_MAP = {
 }
 
 # 会议代码 -> 过滤条件
+# exclude_event 用于消除跨会议重复: CSS 记录同时带 region=US/EU,
+# 只按 region 过滤会把同一篇论文同时登记进 phuse-css 与 phuse-us/eu。
+# Connect / SDE / Data Transparency 记录不带 CSS event,因此排除 CSS 不丢数据。
 CONF_FILTERS = {
-    "phuse-eu":   {"field": "region", "value": "EU"},
-    "phuse-us":   {"field": "region", "value": "US"},
-    "phuse-apac": {"field": "region", "value": "APAC"},
+    "phuse-eu":   {"field": "region", "value": "EU",   "exclude_event": "CSS"},
+    "phuse-us":   {"field": "region", "value": "US",   "exclude_event": "CSS"},
+    "phuse-apac": {"field": "region", "value": "APAC", "exclude_event": "CSS"},
     "phuse-css":  {"field": "event",  "value": "CSS"},
 }
+
+
+def matches_conf_filter(attrs: dict, flt: dict) -> bool:
+    """判断一条 archive 记录是否属于某会议(供 spider 与重建脚本共用)。"""
+    field, value = flt["field"], flt["value"]
+    if (attrs.get(field, "") or "").upper() != value.upper():
+        return False
+    excluded = flt.get("exclude_event")
+    if excluded and (attrs.get("event", "") or "").upper() == excluded.upper():
+        return False
+    return True
+
 
 S3_BASE = "https://phuse.s3.eu-central-1.amazonaws.com"
 API_BASE = "https://cms.phuse.global/api/archives"
@@ -116,16 +131,41 @@ def base_phuse_id(conference: str, year, event: str, paper_code: str, strapi_id)
     return f"PHUSE-{area}-{year}-{_slug(event)}-{code_slug}"
 
 
+def _prefer(entries: list[tuple[Paper, object]]) -> tuple[Paper, object]:
+    """同一篇论文的多条登记里挑一条: 有奖 > keywords 更长 > strapi id 更小(确定性)。"""
+    ordered = sorted(entries, key=lambda x: (0 if x[0].award else 1, -len(x[0].keywords), x[1]))
+    return ordered[0]
+
+
+def dedupe_entries(entries: list[tuple[Paper, object]]) -> list[tuple[Paper, object]]:
+    """按 (会议, 年份, 归一化标题, PDF URL) 合并同一文件的重复登记。
+
+    CMS archive 会把同一个 PDF 以多个 strapi id 重复登记(实测 114 组 phuse-css)。
+    这些记录标题/PDF 完全一致,只有 id/keywords 不同,url 兜底编号 X{strapi_id}
+    因此产生不同 base id,后续按 base id 分组的去重抓不到。PDF 为空的记录不参与
+    (不同来源可能共用标题但无 PDF,不能据此判同)。
+    """
+    buckets: dict[tuple, list[tuple[Paper, object]]] = defaultdict(list)
+    passthrough: list[tuple[Paper, object]] = []
+    for entry in entries:
+        paper, sid = entry
+        if paper.pdf_url:
+            buckets[(paper.conference, paper.year, normalize_title(paper.title), paper.pdf_url)].append(entry)
+        else:
+            passthrough.append(entry)
+    return passthrough + [_prefer(lst) for lst in buckets.values()]
+
+
 def assign_phuse_ids(entries: list[tuple[Paper, object]]) -> list[Paper]:
     """按统一规则分配 id,并做同标题去重与残余冲突消歧。
 
     entries: [(Paper(已填 year/event/paper_code), strapi_id)]。
-    · 同 id 且归一化标题相同 -> 保留 1 条:
-      优先 award 非空 > keywords 更长 > strapi id 更小(确定性)。
+    先按 (会议, 年份, 标题, PDF) 合并重复登记,再按 id 分组:
+    · 同 id 且归一化标题相同 -> 保留 1 条(排序见 _prefer)。
     · 同 id 但标题不同(源数据笔误) -> 每条 id 追加 "-" + md5(归一化标题) 前 6 位大写。
     """
     groups: dict[str, list[tuple[Paper, object]]] = defaultdict(list)
-    for paper, sid in entries:
+    for paper, sid in dedupe_entries(entries):
         key = base_phuse_id(paper.conference, paper.year, paper.event, paper.paper_code, sid)
         groups[key].append((paper, sid))
 
@@ -136,8 +176,7 @@ def assign_phuse_ids(entries: list[tuple[Paper, object]]) -> list[Paper]:
             by_title[normalize_title(it[0].title)].append(it)
         collides = len(by_title) > 1
         for title, lst in by_title.items():
-            lst.sort(key=lambda x: (0 if x[0].award else 1, -len(x[0].keywords), x[1]))
-            paper = lst[0][0]
+            paper = _prefer(lst)[0]
             suffix = "-" + hashlib.md5(title.encode("utf-8")).hexdigest()[:6].upper() if collides else ""
             paper.id = base + suffix
             kept.append(paper)
@@ -179,10 +218,9 @@ class PHUSESpider(BaseSpider):
             log.warning("[%s] 未知 PHUSE 会议代码,返回全部数据", self.conference)
             filtered = all_items
         else:
-            field, value = flt["field"], flt["value"]
             filtered = [
                 item for item in all_items
-                if (item.get("attributes", {}).get(field, "") or "").upper() == value.upper()
+                if matches_conf_filter(item.get("attributes", {}) or {}, flt)
             ]
 
         log.info("[%s] 过滤后 %d / %d 篇", self.conference, len(filtered), len(all_items))
